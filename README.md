@@ -6,14 +6,22 @@ An improved version over **Total PE**, for Windows executables (EXE, DLL, SYS...
 
 As usual, it's a work in progress.
 
-![The summary of a PE file: hashes, checksum validation, import hash](https://github.com/zodiacon/TotalPE2/blob/master/totalpe2-1.png)
-![The strings of the file, filtered](https://github.com/zodiacon/TotalPE2/blob/master/totalpe2-2.png)
-![Exceptions, with the unwind information of a function](https://github.com/zodiacon/TotalPE2/blob/master/totalpe2-3.png)
-![Disassembly with symbols and cross-references](https://github.com/zodiacon/TotalPE2/blob/master/totalpe2-4.png)
-![Comparing two PE files](https://github.com/zodiacon/TotalPE2/blob/master/totalpe2-5.png)
-![Search All: imports, exports, strings, resources, symbols and sections](https://github.com/zodiacon/TotalPE2/blob/master/totalpe2-6.png)
-![An ELF file](https://github.com/zodiacon/TotalPE2/blob/master/totalpe2-7.png)
-![A COFF object file with its CodeView debug information](https://github.com/zodiacon/TotalPE2/blob/master/totalpe2-8.png)
+![The summary of a PE file: hashes, fuzzy hashes, checksum validation, import hash](docs/images/summary.png)
+![Disassembly and decompiled C side by side](docs/images/side-by-side.png)
+
+## Documentation
+
+The full documentation, with screenshots, is in [docs](docs/README.md):
+
+* [Getting Started](docs/getting-started.md) - opening files, the window, navigation, keyboard shortcuts, options
+* [PE Files](docs/pe-files.md) - headers, directories, resources, strings, symbols, hex view, comparing files
+* [Code Analysis](docs/code-analysis.md) - disassembly, flow graphs, the decompiler, library signatures, C++ classes
+* [Drivers, COM, RPC and WinRT](docs/specialized-views.md)
+* [Windows API](docs/windows-api.md)
+* [Security and Threat Analysis](docs/security-analysis.md) - mitigations, signatures, capabilities, YARA, fuzzy hashes, VirusTotal
+* [Other File Formats](docs/other-formats.md) - ELF, COFF object files, static libraries
+* [The tpe Command-Line Tool](docs/tpe.md)
+* [Building from Source](docs/building.md)
 
 ## What it opens
 
@@ -102,7 +110,7 @@ The kind of file is recognized by its contents, not its extension. Open files fr
 Visual Studio 2026 (toolset v145), C++20. The dependencies come from [vcpkg](https://vcpkg.io) (classic mode, triplet `x64-windows-static`):
 
 ```
-vcpkg install lief capstone scintilla lexilla wil nlohmann-json catch2 webview2 --triplet x64-windows-static
+vcpkg install lief capstone scintilla lexilla wil nlohmann-json catch2 webview2 yara[dotnet] --triplet x64-windows-static
 ```
 
 The `WTLHelper` submodule is needed as well (`git submodule update --init`).

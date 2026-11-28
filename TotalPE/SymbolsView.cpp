@@ -5,6 +5,7 @@
 #include "resource.h"
 #include "PEStrings.h"
 #include "TypeExporter.h"
+#include "Helpers.h"
 #include <unordered_set>
 
 CSymbolsView::CSymbolsView(IMainFrame* frame, DiaSession const& session, SymViewType type)
@@ -136,7 +137,7 @@ void CSymbolsView::DoSort(SortInfo const* si) {
 		}
 		return false;
 	};
-	std::ranges::sort(m_Items, compare);
+	m_Items.Sort(compare);
 }
 
 void CSymbolsView::OnStateChanged(HWND, int from, int to, DWORD oldState, DWORD newState) const {
@@ -219,6 +220,14 @@ CString CSymbolsView::GetTitle() const {
 }
 
 LRESULT CSymbolsView::OnCreate(UINT /*uMsg*/, WPARAM /*wParam*/, LPARAM /*lParam*/, BOOL& /*bHandled*/) {
+	// the filter, in a band of its own (the rebar passes its notifications on to this window)
+	CreateSimpleReBar(ATL_SIMPLE_REBAR_NOBORDER_STYLE);
+	CRect rc(0, 0, DpiHelper::Scale(250, m_hWnd), DpiHelper::Scale(20, m_hWnd));
+	m_Filter.Create(m_hWnd, rc, nullptr, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL);
+	m_Filter.SetWatermark(L"Filter by name (Esc to clear)");
+	AddSimpleReBarBand(m_Filter, nullptr, FALSE, DpiHelper::Scale(250, m_hWnd));
+	Helpers::FilterFollowsDpi(m_Filter, 250);
+
 	m_hWndClient = m_List.Create(*this, rcDefault, nullptr, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | LVS_REPORT | LVS_OWNERDATA | LVS_SHAREIMAGELISTS, 0);
 	m_List.SetExtendedListViewStyle(LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT | LVS_EX_INFOTIP);
 	m_List.SetImageList(Frame()->GetImageList(), LVSIL_SMALL);
@@ -248,7 +257,39 @@ LRESULT CSymbolsView::OnCopy(WORD, WORD, HWND, BOOL&) const {
 void CSymbolsView::UpdateUI(bool first) const {
 	Frame()->GetUI().UIEnable(ID_EDIT_COPY, m_List.GetSelectedCount() > 0);
 	if (first)
-		Frame()->SetStatusText(1, std::format(L"Symbols: {}", m_Items.size()).c_str());
+		Frame()->SetStatusText(1, (m_Items.size() == m_Items.TotalSize() ? std::format(L"Symbols: {}", m_Items.size()) :
+			std::format(L"Symbols: {} of {}", m_Items.size(), m_Items.TotalSize())).c_str());
+}
+
+// the symbols whose names contain the filter's text, in any case
+void CSymbolsView::ApplyFilter() {
+	if (m_FilterText.IsEmpty())
+		m_Items.Filter(nullptr);
+	else {
+		CString filter(m_FilterText);
+		filter.MakeLower();
+		m_Items.Filter([&](Item const& item, size_t) {
+			CString name(item.Name.c_str());
+			name.MakeLower();
+			return name.Find(filter) >= 0;
+		});
+	}
+	// the rows hold other symbols now
+	m_List.SetItemState(-1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+	m_List.SetItemCountEx((int)m_Items.size(), LVSICF_NOSCROLL);
+	Sort(m_List, true);
+	m_List.Invalidate();
+	UpdateUI(true);
+}
+
+LRESULT CSymbolsView::OnFilterChanged(WORD, WORD, HWND hWnd, BOOL& handled) {
+	if (hWnd != m_Filter) {
+		handled = FALSE;
+		return 0;
+	}
+	m_Filter.GetWindowText(m_FilterText);
+	ApplyFilter();
+	return 0;
 }
 
 LRESULT CSymbolsView::OnFind(UINT, WPARAM, LPARAM, BOOL&) {
@@ -301,6 +342,7 @@ bool CSymbolsView::HasSymbols(DiaSession const& session, SymViewType type) {
 
 void CSymbolsView::BuildItems() {
 	std::unordered_set<uint32_t> functions;	// the RVAs of functions: their public symbols are not listed again
+	std::vector<Item> items;
 	for (auto tag : Tags(m_Type)) {
 		for (auto& sym : m_Session.FindChildren(nullptr, tag)) {
 			if (!Includes(m_Type, tag, sym))
@@ -316,9 +358,10 @@ void CSymbolsView::BuildItems() {
 			item.Size = tag == SymbolTag::Typedef ? 0 : sym.Length();
 			if (m_Type == SymViewType::Function && tag != SymbolTag::PublicSymbol)
 				functions.insert(item.Rva);
-			m_Items.push_back(std::move(item));
+			items.push_back(std::move(item));
 		}
 	}
 
+	m_Items.Set(std::move(items));
 	m_List.SetItemCount((int)m_Items.size());
 }

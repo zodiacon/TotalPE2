@@ -2,6 +2,8 @@
 
 #include "ViewBase.h"
 #include <VirtualListView.h>
+#include <SortedFilteredVector.h>
+#include <QuickFindEdit.h>
 #include <DiaHelper.h>
 
 class CSymbolsView :
@@ -28,6 +30,7 @@ public:
 	BEGIN_MSG_MAP(CSymbolsView)
 		MESSAGE_HANDLER(CFindReplaceDialog::GetFindReplaceMsg(), OnFind)
 		MESSAGE_HANDLER(WM_CREATE, OnCreate)
+		COMMAND_CODE_HANDLER(EN_DELAYCHANGE, OnFilterChanged)
 		CHAIN_MSG_MAP(CVirtualListView<CSymbolsView>)
 		CHAIN_MSG_MAP(CViewBase<CSymbolsView>)
 	ALT_MSG_MAP(1)
@@ -39,6 +42,7 @@ private:
 	CString GetTitle() const override;
 
 	void BuildItems();
+	void ApplyFilter();
 	static std::vector<SymbolTag> Tags(SymViewType type);
 	static bool Includes(SymViewType type, SymbolTag tag, DiaSymbol const& sym);
 
@@ -65,9 +69,12 @@ private:
 	LRESULT OnCreate(UINT /*uMsg*/, WPARAM /*wParam*/, LPARAM /*lParam*/, BOOL& /*bHandled*/);
 	LRESULT OnCopy(WORD, WORD, HWND, BOOL&) const;
 	LRESULT OnFind(UINT /*uMsg*/, WPARAM /*wParam*/, LPARAM /*lParam*/, BOOL& /*bHandled*/);
+	LRESULT OnFilterChanged(WORD, WORD, HWND, BOOL&);
 
 	CListViewCtrl m_List;
-	std::vector<Item> m_Items;
+	CQuickFindEdit m_Filter;
+	CString m_FilterText;
+	SortedFilteredVector<Item> m_Items;
 	DiaSession const& m_Session;
 	SymViewType m_Type;
 };

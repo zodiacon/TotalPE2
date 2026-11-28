@@ -91,11 +91,12 @@ LRESULT CSecuritySummaryView::OnCustomDraw(int, LPNMHDR hdr, BOOL& handled) {
 		case CDDS_ITEMPREPAINT | CDDS_SUBITEM:
 		{
 			auto row = (int)cd->nmcd.dwItemSpec;
-			// the other columns in the default color (the list keeps the color of the previous column)
-			cd->clrText = CLR_DEFAULT;
+			auto dark = WTLHelper::IsDarkMode();
+			// the other columns in the normal text color (the list keeps the color of the previous column);
+			// in dark mode it must be explicit, as CLR_DEFAULT draws a selected item's text black
+			cd->clrText = dark ? ::GetSysColor(COLOR_WINDOWTEXT) : CLR_DEFAULT;
 			if (cd->iSubItem != Column::Status || row < 0 || row >= (int)m_Items.size())
 				return CDRF_NEWFONT;
-			auto dark = WTLHelper::IsDarkMode();
 			switch (m_Items[row].State) {
 				case SecurityState::Enabled: cd->clrText = dark ? RGB(100, 220, 100) : RGB(0, 128, 0); break;
 				case SecurityState::Partial: cd->clrText = dark ? RGB(255, 190, 80) : RGB(200, 110, 0); break;
