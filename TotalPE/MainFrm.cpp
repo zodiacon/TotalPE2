@@ -2854,8 +2854,10 @@ LRESULT CMainFrame::OnDecompileFunction(WORD /*wNotifyCode*/, WORD /*wID*/, HWND
 }
 
 bool CMainFrame::ReadImage(uint64_t va, uint8_t* buffer, size_t size) const {
+	// (what starts in memory is read: the decompiler decodes instructions from a buffer that can go past the last one, as a
+	// PE file's sections are padded to their alignment)
 	if (m_Elf)
-		return m_Elf.ReadMemory(va, buffer, size);
+		return m_Elf.ReadMemory(va, buffer, size, true);
 	if (!m_PE)
 		return false;
 	auto base = m_PE.GetImageBase();
@@ -3068,6 +3070,8 @@ uint64_t CMainFrame::StubTarget(uint64_t va) const {
 // The name of a function from its symbol (a public symbol's undecorated), or the name of an export. An incremental linking
 // stub ("@ILT+1234(name)") is the function it jumps to.
 std::string CMainFrame::DecompilerFunctionName(uint64_t va) const {
+	if (!m_PE)
+		return {};
 	auto base = m_PE.GetImageBase();
 	if (va < base || va - base > 0xFFFFFFFFULL)
 		return {};
@@ -3455,6 +3459,8 @@ namespace {
 // the frame the prologue makes tells; and of optimized code, those in registers (x86, x64): where each is at the instructions
 // ('parameters': and those on the stack, in the places the function keeps them: of what a handler of it reaches there)
 bool CMainFrame::FunctionLocals(uint64_t va, std::vector<uint64_t> const& instructions, std::vector<GhidraDecompiler::Local>& locals, bool parameters) const {
+	if (!m_PE)
+		return false;
 	auto base = m_PE.GetImageBase();
 	if (va < base || va - base > 0xFFFFFFFFULL)
 		return false;
@@ -3569,9 +3575,35 @@ bool CMainFrame::FunctionLocals(uint64_t va, std::vector<uint64_t> const& instru
 	return !locals.empty();
 }
 
+// A session for a target (the language and the compiler), of nothing yet
+std::shared_ptr<CMainFrame::DecompilerSession> CMainFrame::NewDecompilerSession(std::string const& target) {
+	auto session = std::make_shared<DecompilerSession>();
+	session->Frame = this;
+	session->Window = m_hWnd;
+	session->Target = target;
+	// the language definitions are next to the executable
+	WCHAR folder[MAX_PATH];
+	::GetModuleFileName(nullptr, folder, _countof(folder));
+	*wcsrchr(folder, L'\\') = 0;
+	session->Languages = std::wstring(folder) + L"\\Decompiler\\languages";
+	// (the decompiler opens them by narrow names: a path that is not ASCII is given by its short name, if it has one)
+	if (std::ranges::any_of(session->Languages, [](wchar_t ch) { return ch > 0x7F; })) {
+		WCHAR shortPath[MAX_PATH];
+		if (auto chars = ::GetShortPathName(session->Languages.c_str(), shortPath, _countof(shortPath)); chars && chars < _countof(shortPath))
+			session->Languages = shortPath;
+	}
+	return session;
+}
+
 std::shared_ptr<CMainFrame::DecompilerSession> CMainFrame::Decompiler(std::wstring& error) {
 	if (m_Decompiler)
 		return m_Decompiler;
+	if (m_Elf)
+		return m_Decompiler = ElfDecompiler(error);
+	if (!m_PE) {
+		error = L"No file is open.";
+		return nullptr;
+	}
 
 	auto machine = m_PE.GetFileInfo()->IsPE64 ? m_PE.GetNTHeader()->NTHdr64.FileHeader.Machine : m_PE.GetNTHeader()->NTHdr32.FileHeader.Machine;
 	PCSTR target;
@@ -3584,23 +3616,9 @@ std::shared_ptr<CMainFrame::DecompilerSession> CMainFrame::Decompiler(std::wstri
 			return nullptr;
 	}
 
-	auto session = std::make_shared<DecompilerSession>();
-	session->Frame = this;
-	session->Window = m_hWnd;
-	session->Target = target;
+	auto session = NewDecompilerSession(target);
 	session->Win32 = Win32Api::Get(machine == IMAGE_FILE_MACHINE_AMD64 ? Win32Api::Machine::X64 :
 		machine == IMAGE_FILE_MACHINE_I386 ? Win32Api::Machine::X86 : Win32Api::Machine::Arm64);
-	// the language definitions are next to the executable
-	WCHAR folder[MAX_PATH];
-	::GetModuleFileName(nullptr, folder, _countof(folder));
-	*wcsrchr(folder, L'\\') = 0;
-	session->Languages = std::wstring(folder) + L"\\Decompiler\\languages";
-	// (the decompiler opens them by narrow names: a path that is not ASCII is given by its short name, if it has one)
-	if (std::ranges::any_of(session->Languages, [](wchar_t ch) { return ch > 0x7F; })) {
-		WCHAR shortPath[MAX_PATH];
-		if (auto chars = ::GetShortPathName(session->Languages.c_str(), shortPath, _countof(shortPath)); chars && chars < _countof(shortPath))
-			session->Languages = shortPath;
-	}
 
 	// Calls by name: of the functions the symbols know (asked for when a call is seen: a debug build has hundreds of
 	// thousands), of the exports, and of the imports (through their entries in the import address table)
@@ -3788,6 +3806,48 @@ std::shared_ptr<CMainFrame::DecompilerSession> CMainFrame::Decompiler(std::wstri
 	return m_Decompiler;
 }
 
+// The decompiler of an ELF file: x64, x86 and ARM64 code (of Linux and the like), by gcc's calling conventions (which clang
+// follows too). Its sections are named (the global variables that have no name are named for them), and what is read in
+// those that are not written is known: strings, constants, code. (.got and .got.plt are written: by the loader, so what is
+// in them in the file is not what a call through them reaches.) The Win32 metadata is of no use here.
+std::shared_ptr<CMainFrame::DecompilerSession> CMainFrame::ElfDecompiler(std::wstring& error) {
+	PCSTR target = nullptr;
+	if (!m_Elf.BigEndian()) {
+		switch (m_Elf.Machine()) {
+			case 62: target = m_Elf.Is64() ? "x86:LE:64:default:gcc" : nullptr; break;		// EM_X86_64 (not the x32 ABI)
+			case 3: target = m_Elf.Is64() ? nullptr : "x86:LE:32:default:gcc"; break;		// EM_386
+			case 183: target = m_Elf.Is64() ? "AARCH64:LE:64:v8A:default" : nullptr; break;	// EM_AARCH64 (not ILP32)
+		}
+	}
+	if (!target) {
+		error = L"The decompiler handles x64, x86 and ARM64 code only.";
+		return nullptr;
+	}
+	if (m_Elf.Type() == 1) {
+		error = L"A relocatable object (.o) cannot be decompiled: its sections are not at addresses of their own.";
+		return nullptr;
+	}
+
+	auto session = NewDecompilerSession(target);
+	constexpr uint64_t ShfWrite = 1, ShfAlloc = 2, ShfTls = 0x400;
+	for (auto const& s : m_Elf.Sections()) {
+		// (the thread local sections are templates: their addresses are those of other sections too)
+		if (!(s.Flags & ShfAlloc) || (s.Flags & ShfTls) || !s.Size || !s.Address)
+			continue;
+		session->Sections.push_back({ s.Address, s.Size, s.Name });
+		if (!(s.Flags & ShfWrite))
+			session->ReadOnly.emplace_back(s.Address, s.Size);
+	}
+	// without sections (they were stripped): the segments that are not written
+	if (session->Sections.empty()) {
+		constexpr uint32_t PtLoad = 1, PfWrite = 2;
+		for (auto const& ph : m_Elf.ProgramHeaders())
+			if (ph.Type == PtLoad && !(ph.Flags & PfWrite) && ph.MemorySize)
+				session->ReadOnly.emplace_back(ph.VirtualAddress, ph.MemorySize);
+	}
+	return session;
+}
+
 GhidraDecompiler* CMainFrame::DecompilerSession::Open(std::string& error) {
 	if (Decompiler)
 		return Decompiler.get();
@@ -3881,6 +3941,8 @@ GhidraDecompiler* CMainFrame::DecompilerSession::Open(std::string& error) {
 	decompiler->SetDeclarationSource([this](uint64_t va) {
 		std::string declaration;
 		Ask([&] {
+			if (!Frame->m_PE)
+				return;
 			auto base = Frame->m_PE.GetImageBase();
 			if (Stale || va < base || va - base > 0xFFFFFFFFULL)
 				return;
@@ -3948,6 +4010,8 @@ GhidraDecompiler* CMainFrame::DecompilerSession::Open(std::string& error) {
 		});
 	decompiler->SetCommentSource([this](std::vector<std::pair<uint64_t, std::string>>& comments) {
 		Ask([&] {
+			if (!Frame->m_PE)
+				return;		// (the user's comments are of PE files)
 			auto base = Frame->m_PE.GetImageBase();
 			for (auto const& [rva, text] : Frame->m_Annotations.Comments)
 				comments.emplace_back(base + rva, std::string(CW2A(text.c_str(), CP_UTF8)));

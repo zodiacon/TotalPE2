@@ -442,8 +442,10 @@ private:
 		// runs 'ask' on the frame's thread (unless the file was closed); false if it did not run
 		bool Ask(std::function<void()> const& ask);
 	};
-	// the decompiler of the PE file; null, with the reason, if there is none for its machine
+	// the decompiler of the open file (PE or ELF); null, with the reason, if there is none for its machine
 	std::shared_ptr<DecompilerSession> Decompiler(std::wstring& error);
+	std::shared_ptr<DecompilerSession> NewDecompilerSession(std::string const& target);
+	std::shared_ptr<DecompilerSession> ElfDecompiler(std::wstring& error);
 	// the file is closed (or what the decompiler was told of changes): the decompiler's work in progress reads nothing
 	// more of it, and the decompiler is destroyed on its thread
 	void CloseDecompiler(bool closed = true);

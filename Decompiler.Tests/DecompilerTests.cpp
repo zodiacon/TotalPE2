@@ -461,6 +461,35 @@ TEST_CASE("A function of ARM64 code", "[decompiler]") {
 	CHECK_THAT(code, !ContainsSubstring("WARNING"));
 }
 
+// The targets of ELF files (Linux and the like): gcc's calling conventions
+TEST_CASE("Functions of ELF files", "[decompiler]") {
+	SECTION("x64: the parameters are in rdi and rsi (System V), not rcx and rdx") {
+		Fixture f("x86:LE:64:default:gcc");
+		f.Image.At(0x401000).Bytes({ 0x8D, 0x04, 0x37, 0xC3 });		// lea eax, [rdi+rsi]; ret
+		f.Open();
+		auto code = f.Decompile(0x401000, "add");
+		CHECK_THAT(code, ContainsSubstring("param_2 + param_1") || ContainsSubstring("param_1 + param_2"));
+		CHECK_THAT(code, !ContainsSubstring("WARNING"));
+		CHECK_THAT(code, !ContainsSubstring("in_RDI"));
+	}
+	SECTION("x86: the parameters are on the stack") {
+		Fixture f("x86:LE:32:default:gcc");
+		f.Image.At(0x8049000).Bytes({ 0x8B, 0x44, 0x24, 0x04, 0x03, 0x44, 0x24, 0x08, 0xC3 });	// mov eax, [esp+4]; add eax, [esp+8]; ret
+		f.Open();
+		auto code = f.Decompile(0x8049000, "add");
+		CHECK_THAT(code, ContainsSubstring("param_2 + param_1") || ContainsSubstring("param_1 + param_2"));
+		CHECK_THAT(code, !ContainsSubstring("WARNING"));
+	}
+	SECTION("ARM64") {
+		Fixture f("AARCH64:LE:64:v8A:default");
+		f.Image.At(0x400000).U32(0x0B010000).U32(0xD65F03C0);	// add w0, w0, w1; ret
+		f.Open();
+		auto code = f.Decompile(0x400000, "add");
+		CHECK_THAT(code, ContainsSubstring("param_2 + param_1") || ContainsSubstring("param_1 + param_2"));
+		CHECK_THAT(code, !ContainsSubstring("WARNING"));
+	}
+}
+
 TEST_CASE("What the decompiler cannot do", "[decompiler]") {
 	SECTION("a language that is not there") {
 		Initialize();

@@ -520,8 +520,8 @@ int64_t ElfFile::OffsetOfAddress(uint64_t address) const {
 	return -1;
 }
 
-bool ElfFile::ReadMemory(uint64_t address, uint8_t* buffer, size_t size) const {
-	if (m_Type == 1 || (size && address + size < address))
+bool ElfFile::ReadMemory(uint64_t address, uint8_t* buffer, size_t size, bool padded) const {
+	if (m_Type == 1 || (!padded && size && address + size < address))
 		return false;
 	// the part of memory an address is in: where it starts, its size there, and the offset and size of what the file has of it
 	struct Extent {
@@ -537,12 +537,19 @@ bool ElfFile::ReadMemory(uint64_t address, uint8_t* buffer, size_t size) const {
 				extents.push_back({ s.Address, s.Size, s.Offset, s.Type == ShtNoBits ? 0 : s.Size });
 	}
 
+	bool first = true;
 	while (size > 0) {
 		auto it = std::ranges::find_if(extents, [&](Extent const& e) {
 			return address >= e.Address && address - e.Address < e.MemorySize;
 		});
-		if (it == extents.end())
-			return false;	// between segments: nothing is mapped there
+		if (it == extents.end()) {
+			// between segments: nothing is mapped there
+			if (!padded || first)
+				return false;
+			memset(buffer, 0, size);
+			return true;
+		}
+		first = false;
 		uint64_t at = address - it->Address;
 		uint64_t count = std::min<uint64_t>(size, it->MemorySize - at);
 		// in the file up to its size (and the file's end), zeros after

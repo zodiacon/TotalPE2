@@ -106,8 +106,10 @@ public:
 	int64_t OffsetOfAddress(uint64_t address) const;
 	// The bytes at a virtual address as the loader maps them: by the PT_LOAD segments (by the allocated sections if there are
 	// none), zeros past what the file has of a segment (.bss). False if any of it is outside them, and for a relocatable
-	// object (its sections are all at 0: they have no addresses of their own)
-	bool ReadMemory(uint64_t address, uint8_t* buffer, size_t size) const;
+	// object (its sections are all at 0: they have no addresses of their own). 'padded': a read that starts in memory is
+	// answered, with zeros from where memory ends (the decompiler decodes instructions from a buffer that can go past the
+	// last one)
+	bool ReadMemory(uint64_t address, uint8_t* buffer, size_t size, bool padded = false) const;
 	// The section that holds a virtual address (allocated sections only); -1 if none
 	int SectionOfAddress(uint64_t address) const;
 

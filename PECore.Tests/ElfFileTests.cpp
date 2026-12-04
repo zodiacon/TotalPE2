@@ -342,6 +342,15 @@ TEST_CASE("The memory of an ELF file, as it is loaded", "[elf]") {
 		CHECK_FALSE(elf.ReadMemory(~0ull - 1, code, 4));
 		CHECK(elf.ReadMemory(Base + memorySize - 4, code, 4));
 		CHECK(elf.ReadMemory(Base, code, 0));
+
+		// padded (as the decompiler reads): what starts in memory is read, with zeros past its end; what starts outside is not
+		memset(code, 0xCC, sizeof(code));
+		REQUIRE(elf.ReadMemory(Base + memorySize - 2, code, 4, true));
+		CHECK(std::ranges::all_of(std::span(code, 4), [](uint8_t b) { return b == 0; }));	// (the zeros of the segment, then those after it)
+		memset(tail, 0xCC, sizeof(tail));
+		REQUIRE(elf.ReadMemory(Base + fileSize - 1, tail, sizeof(tail), true));
+		CHECK(tail[0] == data[fileSize - 1]);
+		CHECK_FALSE(elf.ReadMemory(Base - 1, code, 4, true));
 	}
 	SECTION("by the sections, if there are no segments: .bss is zeros") {
 		data[56] = data[57] = 0;	// e_phnum
