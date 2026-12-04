@@ -310,6 +310,53 @@ TEST_CASE("A 32-bit big-endian relocatable object", "[elf]") {
 	CHECK(s.SectionIndex == 0xFFF1);
 	CHECK_FALSE(s.Dynamic);
 	CHECK(elf.ProgramHeaders().empty());
+	// its sections have no addresses: it has no memory to read
+	uint8_t byte;
+	CHECK_FALSE(elf.ReadMemory(0, &byte, 1));
+}
+
+TEST_CASE("The memory of an ELF file, as it is loaded", "[elf]") {
+	auto data = BuildElf64();
+	auto fileSize = data.size();
+	uint8_t code[5]{};
+
+	SECTION("by the segments: zeros past what the file has of one") {
+		uint64_t memorySize = fileSize + 0x100;
+		memcpy(data.data() + 64 + 56 + 40, &memorySize, 8);	// the LOAD segment's p_memsz
+		ElfFile elf;
+		REQUIRE(elf.Parse(AsBytes(data)));
+		REQUIRE(elf.ReadMemory(elf.Entry(), code, sizeof(code)));
+		CHECK(memcmp(code, data.data() + (elf.Entry() - Base), sizeof(code)) == 0);	// push rbp; mov rbp, rsp; ret
+		CHECK(code[0] == 0x55);
+
+		// across the end of the file's part: its bytes, then zeros
+		uint8_t tail[16];
+		memset(tail, 0xCC, sizeof(tail));
+		REQUIRE(elf.ReadMemory(Base + fileSize - 8, tail, sizeof(tail)));
+		CHECK(memcmp(tail, data.data() + fileSize - 8, 8) == 0);
+		CHECK(std::ranges::all_of(std::span(tail).subspan(8), [](uint8_t b) { return b == 0; }));
+
+		// nothing is mapped before the segment, or past it
+		CHECK_FALSE(elf.ReadMemory(Base - 1, code, 1));
+		CHECK_FALSE(elf.ReadMemory(Base + memorySize - 2, code, 4));
+		CHECK_FALSE(elf.ReadMemory(~0ull - 1, code, 4));
+		CHECK(elf.ReadMemory(Base + memorySize - 4, code, 4));
+		CHECK(elf.ReadMemory(Base, code, 0));
+	}
+	SECTION("by the sections, if there are no segments: .bss is zeros") {
+		data[56] = data[57] = 0;	// e_phnum
+		ElfFile elf;
+		REQUIRE(elf.Parse(AsBytes(data)));
+		REQUIRE(elf.ProgramHeaders().empty());
+		REQUIRE(elf.ReadMemory(elf.Entry(), code, sizeof(code)));
+		CHECK(code[0] == 0x55);
+		CHECK(code[4] == 0xC3);
+		uint8_t bss[8];
+		memset(bss, 0xCC, sizeof(bss));
+		REQUIRE(elf.ReadMemory(Base + 0x3000, bss, sizeof(bss)));
+		CHECK(std::ranges::all_of(bss, [](uint8_t b) { return b == 0; }));
+		CHECK_FALSE(elf.ReadMemory(Base + 0x3100, bss, 1));	// past .bss
+	}
 }
 
 TEST_CASE("What is not an ELF file", "[elf]") {
@@ -360,6 +407,10 @@ TEST_CASE("Real ELF files", "[elf][system]") {
 		CHECK_FALSE(elf.Sections().empty());
 		CHECK(elf.OffsetOfAddress(elf.Entry()) >= 0);
 		CHECK(elf.Sections()[elf.SectionOfAddress(elf.Entry())].Name == ".text");
+		// the memory at the entry point is the file's bytes there
+		uint8_t code[16];
+		REQUIRE(elf.ReadMemory(elf.Entry(), code, sizeof(code)));
+		CHECK(memcmp(code, elf.Data().data() + elf.OffsetOfAddress(elf.Entry()), sizeof(code)) == 0);
 		files++;
 	}
 	if (files == 0)

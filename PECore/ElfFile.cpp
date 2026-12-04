@@ -520,6 +520,45 @@ int64_t ElfFile::OffsetOfAddress(uint64_t address) const {
 	return -1;
 }
 
+bool ElfFile::ReadMemory(uint64_t address, uint8_t* buffer, size_t size) const {
+	if (m_Type == 1 || (size && address + size < address))
+		return false;
+	// the part of memory an address is in: where it starts, its size there, and the offset and size of what the file has of it
+	struct Extent {
+		uint64_t Address, MemorySize, Offset, FileSize;
+	};
+	std::vector<Extent> extents;
+	for (auto const& ph : m_ProgramHeaders)
+		if (ph.Type == PtLoad && ph.MemorySize)
+			extents.push_back({ ph.VirtualAddress, ph.MemorySize, ph.Offset, std::min(ph.FileSize, ph.MemorySize) });
+	if (extents.empty()) {
+		for (auto const& s : m_Sections)
+			if ((s.Flags & ShfAlloc) && s.Size)
+				extents.push_back({ s.Address, s.Size, s.Offset, s.Type == ShtNoBits ? 0 : s.Size });
+	}
+
+	while (size > 0) {
+		auto it = std::ranges::find_if(extents, [&](Extent const& e) {
+			return address >= e.Address && address - e.Address < e.MemorySize;
+		});
+		if (it == extents.end())
+			return false;	// between segments: nothing is mapped there
+		uint64_t at = address - it->Address;
+		uint64_t count = std::min<uint64_t>(size, it->MemorySize - at);
+		// in the file up to its size (and the file's end), zeros after
+		uint64_t inFile = 0;
+		if (at < it->FileSize && it->Offset + at < m_Data.size())
+			inFile = std::min({ count, it->FileSize - at, (uint64_t)m_Data.size() - (it->Offset + at) });
+		if (inFile)
+			memcpy(buffer, m_Data.data() + it->Offset + at, (size_t)inFile);
+		memset(buffer + inFile, 0, (size_t)(count - inFile));
+		buffer += count;
+		address += count;
+		size -= (size_t)count;
+	}
+	return true;
+}
+
 int ElfFile::SectionOfAddress(uint64_t address) const {
 	for (int i = 0; i < (int)m_Sections.size(); i++) {
 		auto const& s = m_Sections[i];

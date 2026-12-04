@@ -10,8 +10,8 @@ enum class ElfViewKind {
 	DebugInfo, CompileUnits, Functions,		// the debug information (DWARF), in the file or in its debug file
 };
 
-// The lists of an ELF file (see ElfFile.h). Double-click a row to see what it points to: code is disassembled (x86 and x64),
-// anything else is shown in the hex view.
+// The lists of an ELF file (see ElfFile.h). Double-click a row to see what it points to: code is disassembled (x86, x64 and
+// ARM64), anything else is shown in the hex view. Right-click a row for both (code can be shown in hex too).
 class CElfView :
 	public CViewBase<CElfView>,
 	public CVirtualListView<CElfView> {
@@ -24,6 +24,7 @@ public:
 	void DoSort(SortInfo const* si);
 	bool IsSortable(HWND, int col) const;
 	bool OnDoubleClickList(HWND, int row, int col, CPoint const& pt) const;
+	bool OnRightClickList(HWND, int row, int col, POINT const& pt) const;
 	void OnStateChanged(HWND, int from, int to, DWORD oldState, DWORD newState) const;
 	void UpdateUI(bool first = false) const;
 
@@ -74,6 +75,8 @@ private:
 	std::wstring SectionName(uint32_t index) const;
 	// the address a symbol or relocation means; relocatable objects have offsets in a section instead
 	bool IsRelocatable() const { return m_Elf.Type() == 1; }
+	// shows what a row points to: as code (disassembled) or in hex
+	bool Show(Row const& row, bool code) const;
 
 	LRESULT OnCreate(UINT /*uMsg*/, WPARAM /*wParam*/, LPARAM /*lParam*/, BOOL& /*bHandled*/);
 	LRESULT OnFind(UINT, WPARAM, LPARAM, BOOL&);

@@ -2854,6 +2854,10 @@ LRESULT CMainFrame::OnDecompileFunction(WORD /*wNotifyCode*/, WORD /*wID*/, HWND
 }
 
 bool CMainFrame::ReadImage(uint64_t va, uint8_t* buffer, size_t size) const {
+	if (m_Elf)
+		return m_Elf.ReadMemory(va, buffer, size);
+	if (!m_PE)
+		return false;
 	auto base = m_PE.GetImageBase();
 	auto const& nt = *m_PE.GetNTHeader();
 	bool pe64 = m_PE.GetFileInfo()->IsPE64;

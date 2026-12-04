@@ -2,6 +2,7 @@
 #include "ElfView.h"
 #include "PEStrings.h"
 #include "ItaniumDemangle.h"
+#include "CodeAnalysis.h"
 #include "resource.h"
 #include <SortHelper.h>
 #include <ClipboardHelper.h>
@@ -334,16 +335,42 @@ void CElfView::DoSort(SortInfo const* si) {
 	});
 }
 
-bool CElfView::OnDoubleClickList(HWND, int row, int, CPoint const&) const {
-	if (row < 0 || row >= (int)m_Rows.size())
-		return false;
-	auto const& r = m_Rows[row];
+bool CElfView::Show(Row const& r, bool code) const {
 	switch (r.Go) {
-		case Target::Address: return Frame()->ShowElfAddress(r.Where, r.Code);
-		case Target::SectionOffset: return Frame()->ShowElfSection(r.Section, (int64_t)r.Where, r.Code);
+		case Target::Address: return Frame()->ShowElfAddress(r.Where, code);
+		case Target::SectionOffset: return Frame()->ShowElfSection(r.Section, (int64_t)r.Where, code);
 		case Target::FileOffset: return Frame()->ShowElfFileOffset((int64_t)r.Where);
 	}
 	return false;
+}
+
+bool CElfView::OnDoubleClickList(HWND, int row, int, CPoint const&) const {
+	if (row < 0 || row >= (int)m_Rows.size())
+		return false;
+	return Show(m_Rows[row], m_Rows[row].Code);
+}
+
+// Disassemble (code of x86, x64 and ARM64), Show in Hex (anything with a place in the file), Copy
+bool CElfView::OnRightClickList(HWND, int row, int, POINT const& pt) const {
+	if (row < 0 || row >= (int)m_Rows.size())
+		return false;
+	auto const& r = m_Rows[row];
+	bool disassemble = r.Code && r.Go != Target::None && r.Go != Target::FileOffset && ArchOfElfMachine(m_Elf.Machine()).has_value();
+	CMenu menu;
+	menu.CreatePopupMenu();
+	if (disassemble)
+		menu.AppendMenu(MF_STRING, ID_VIEW_DISASSEMBLE, L"&Disassemble");
+	if (r.Go != Target::None)
+		menu.AppendMenu(MF_STRING, ID_STRINGS_HEX, L"Show in &Hex");
+	if (menu.GetMenuItemCount() > 0)
+		menu.AppendMenu(MF_SEPARATOR);
+	menu.AppendMenu(MF_STRING, ID_EDIT_COPY, L"&Copy\tCtrl+C");
+	switch (Frame()->ShowContextMenu(menu, TPM_RETURNCMD, pt.x, pt.y, m_hWnd)) {
+		case ID_VIEW_DISASSEMBLE: Show(r, true); break;
+		case ID_STRINGS_HEX: Show(r, false); break;
+		case ID_EDIT_COPY: ClipboardHelper::CopyText(m_hWnd, ListViewHelper::GetSelectedRowsAsString(m_List)); break;
+	}
+	return true;
 }
 
 void CElfView::OnStateChanged(HWND, int, int, DWORD oldState, DWORD newState) const {
