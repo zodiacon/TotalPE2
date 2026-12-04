@@ -517,10 +517,16 @@ std::wstring CMainFrame::FunctionName(std::wstring const& name) {
 			&& (pos + 8 == text.size() || !iswalnum(text[pos + 8]) && text[pos + 8] != L'_');
 	};
 
-	// the parameters: the first '(' outside template arguments and quoted names, but not the one of "operator()"
+	// the parameters: the first '(' outside template arguments and quoted names, but not the one of "operator()", nor
+	// Itanium's "(anonymous namespace)", which is a part of the name
 	int depth = 0;
 	size_t end = std::wstring::npos;
+	constexpr std::wstring_view anonymous = L"(anonymous namespace)";
 	for (size_t i = 0; i < text.size() && end == std::wstring::npos; i++) {
+		if (text.compare(i, anonymous.size(), anonymous) == 0) {
+			i += anonymous.size() - 1;
+			continue;
+		}
 		switch (text[i]) {
 			case L'<': case L'`': depth++; break;
 			case L'>': case L'\'': if (depth > 0) depth--; break;
@@ -3070,6 +3076,13 @@ uint64_t CMainFrame::StubTarget(uint64_t va) const {
 // The name of a function from its symbol (a public symbol's undecorated), or the name of an export. An incremental linking
 // stub ("@ILT+1234(name)") is the function it jumps to.
 std::string CMainFrame::DecompilerFunctionName(uint64_t va) const {
+	// an ELF file: of its symbols (.symtab, .dynsym) or the functions of its DWARF, demangled, without their signatures
+	if (m_Elf) {
+		auto name = ResolveVa(va);
+		if (name.empty() || name.find(L"+0x") != std::wstring::npos)
+			return {};		// none, or a place inside a function
+		return Narrow(FunctionName(name));
+	}
 	if (!m_PE)
 		return {};
 	auto base = m_PE.GetImageBase();
