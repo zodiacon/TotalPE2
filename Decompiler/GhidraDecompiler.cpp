@@ -1403,7 +1403,7 @@ Datatype* GhidraDecompiler::Impl::NamedType(std::string const& name) {
 	bool windows = Target.find("windows") != std::string::npos;
 	struct Synonym {
 		char const* Name;
-		int4 Size;		// 0: of a pointer, -1: of a long (4 on Windows, 8 elsewhere)
+		int4 Size;		// 0: of a pointer, -1: of a long (4 on Windows; elsewhere a pointer's: 8 of LP64, 4 of 32 bit code)
 		type_metatype Meta;
 		char const* Pointee;	// of a pointer: what it points to
 	};
@@ -1439,7 +1439,7 @@ Datatype* GhidraDecompiler::Impl::NamedType(std::string const& name) {
 			continue;
 		if (synonym.Meta == TYPE_PTR)
 			return types->getTypePointer(pointer, NamedType(synonym.Pointee), space->getWordSize());
-		auto size = synonym.Size == 0 ? pointer : synonym.Size < 0 ? (windows ? 4 : 8) : synonym.Size;
+		auto size = synonym.Size == 0 ? pointer : synonym.Size < 0 ? (windows ? 4 : pointer) : synonym.Size;
 		return types->getBase(size, synonym.Meta);
 	}
 	return nullptr;
@@ -2758,18 +2758,28 @@ Datatype* GhidraDecompiler::Impl::DeclaredType(std::string const& text, bool res
 	else if (first == "enum")
 		base = types->getBase(4, TYPE_INT);
 	else {
+		// Windows' and elsewhere's (an ELF file's: Linux, of gcc's targets): wchar_t, wint_t of 4 bytes there, time_t of a
+		// long's (a pointer's)
+		bool windows = Target.find("windows") != std::string::npos;
 		struct Alias {
 			char const* Name;
 			int4 Size;		// 0: of a pointer
 			type_metatype Meta;
 		};
 		static Alias const aliases[] = { { "size_t", 0, TYPE_UINT }, { "rsize_t", 0, TYPE_UINT }, { "uintptr_t", 0, TYPE_UINT },
-			{ "intptr_t", 0, TYPE_INT }, { "ptrdiff_t", 0, TYPE_INT }, { "errno_t", 4, TYPE_INT }, { "wint_t", 2, TYPE_UINT },
-			{ "wctype_t", 2, TYPE_UINT }, { "__time64_t", 8, TYPE_INT }, { "time_t", 8, TYPE_INT },
-			{ "EXCEPTION_DISPOSITION", 4, TYPE_INT } };
+			{ "intptr_t", 0, TYPE_INT }, { "ptrdiff_t", 0, TYPE_INT }, { "errno_t", 4, TYPE_INT }, { "wctype_t", 2, TYPE_UINT },
+			{ "__time64_t", 8, TYPE_INT }, { "EXCEPTION_DISPOSITION", 4, TYPE_INT },
+			// POSIX's (of glibc: off_t, pthread_t and nfds_t are longs)
+			{ "off_t", 0, TYPE_INT }, { "pid_t", 4, TYPE_INT }, { "uid_t", 4, TYPE_UINT }, { "gid_t", 4, TYPE_UINT },
+			{ "mode_t", 4, TYPE_UINT }, { "socklen_t", 4, TYPE_UINT }, { "useconds_t", 4, TYPE_UINT }, { "clockid_t", 4, TYPE_INT },
+			{ "nfds_t", 0, TYPE_UINT }, { "pthread_t", 0, TYPE_UINT } };
 		for (auto const& a : aliases)
 			if (joined == a.Name)
 				base = alias(types->getBase(a.Size ? a.Size : p, a.Meta), a.Name);
+		if (joined == "wint_t")
+			base = alias(types->getBase(windows ? 2 : 4, TYPE_UINT), joined);
+		else if (joined == "time_t")
+			base = alias(types->getBase(windows ? 8 : p, TYPE_INT), joined);
 		if (base)
 			;
 		else if (joined == "void") {
@@ -2781,7 +2791,7 @@ Datatype* GhidraDecompiler::Impl::DeclaredType(std::string const& text, bool res
 			base = alias(pointerTo(types->getTypeChar(1)), joined);
 		else if (joined == "_locale_t")
 			base = alias(pointerTo(types->getTypeVoid()), joined);
-		else if (joined == "_PVFV" || joined == "_PIFV" || joined == "_onexit_t")
+		else if (joined == "_PVFV" || joined == "_PIFV" || joined == "_onexit_t" || joined == "sighandler_t" || joined == "__sighandler_t")
 			base = alias(codePointer(), joined);
 		else if (joined == "FILE") {
 			if (!pointers)
@@ -2792,7 +2802,9 @@ Datatype* GhidraDecompiler::Impl::DeclaredType(std::string const& text, bool res
 			base = types->getBase(1, TYPE_BOOL);
 		else if (joined == "char" || joined == "char8_t")
 			base = types->getTypeChar(1);
-		else if (joined == "wchar_t" || joined == "char16_t")
+		else if (joined == "wchar_t")
+			base = types->getTypeChar(windows ? 2 : 4);
+		else if (joined == "char16_t")
 			base = types->getTypeChar(2);
 		else if (joined == "char32_t")
 			base = types->getTypeChar(4);

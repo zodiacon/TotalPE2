@@ -11,6 +11,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "TestImage.h"
+#include <LibraryPrototypes.h>
 
 using Catch::Matchers::ContainsSubstring;
 
@@ -573,6 +574,42 @@ TEST_CASE("A call through a PLT stub", "[decompiler]") {
 		auto code = f.Decompile(Caller, "main");
 		CHECK_THAT(code, ContainsSubstring("puts(1)"));
 	}
+}
+
+// Every declaration of LibraryPrototypes.h is one the decompiler takes, of every target (Windows' and ELF files')
+TEST_CASE("The declarations of the libraries", "[decompiler]") {
+	auto target = GENERATE(X64, X86, Arm64, "x86:LE:64:default:gcc", "x86:LE:32:default:gcc", "AARCH64:LE:64:v8A:default");
+	INFO(target);
+	Fixture f(target);
+	f.Open();
+	for (auto declaration : LibraryPrototypes::Declarations) {
+		std::string error;
+		auto prototype = f.Decompiler.DeclaredPrototype(declaration, error);
+		INFO(declaration);
+		INFO(error);
+		CHECK(!prototype.empty());
+	}
+}
+
+// An import of an ELF file whose prototype the decompiler has (its name, from the caller): its parameters are of their types
+TEST_CASE("The prototype of an import of an ELF file", "[decompiler]") {
+	constexpr uint64_t Caller = 0x401000, Got = 0x403018, Text = 0x402000;
+	Fixture f("x86:LE:64:default:gcc");
+	f.Image.At(Caller)
+		.Bytes({ 0x48, 0x83, 0xEC, 0x08 })			// sub rsp, 8
+		.Bytes({ 0x48, 0x8D, 0x3D }).Rel32(Text)	// lea rdi, [rip+Text]
+		.Bytes({ 0xFF, 0x15 }).Rel32(Got)			// call [rip+puts's slot]
+		.Bytes({ 0x48, 0x83, 0xC4, 0x08, 0xC3 });	// add rsp, 8; ret
+	f.Image.At(Text).Text("Hello");
+	f.Image.At(Got).U64(0);
+	uint64_t puts = 0;
+	f.Decompiler.SetDeclarationSource([&](uint64_t address) { return address == puts ? std::string("puts") : std::string(); });
+	f.Open();
+	f.Decompiler.AddReadOnly(Text, 0x100);
+	puts = f.Decompiler.AddImport(Got, "puts");
+	REQUIRE(puts != 0);
+	auto code = f.Decompile(Caller, "main");
+	CHECK_THAT(code, ContainsSubstring("puts(\"Hello\")"));
 }
 
 TEST_CASE("What the decompiler cannot do", "[decompiler]") {

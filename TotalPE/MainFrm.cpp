@@ -3985,6 +3985,15 @@ GhidraDecompiler* CMainFrame::DecompilerSession::Open(std::string& error) {
 	decompiler->SetDeclarationSource([this](uint64_t va) {
 		std::string declaration;
 		Ask([&] {
+			// An ELF file: an import (and the stub of the PLT that jumps to it) by its name, whose prototype the decompiler
+			// has if it is of the C runtime, POSIX or glibc (LibraryPrototypes.h)
+			if (Frame->m_Elf) {
+				if (auto import = ImportAt.find(va); import != ImportAt.end())
+					declaration = Imports[import->second].Name;
+				else if (auto name = Frame->ResolveVa(va); name.ends_with(L"@plt"))
+					declaration = Narrow(name.substr(0, name.size() - 4));
+				return;
+			}
 			if (!Frame->m_PE)
 				return;
 			auto base = Frame->m_PE.GetImageBase();
