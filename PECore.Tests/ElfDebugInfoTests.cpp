@@ -4,6 +4,7 @@
 #include <ElfDebugInfo.h>
 #include <zlib.h>
 #include <algorithm>
+#include <map>
 
 namespace {
 	using Bytes = std::vector<uint8_t>;
@@ -155,6 +156,33 @@ namespace {
 	std::span<const std::byte> AsBytes(Bytes const& b) {
 		return std::as_bytes(std::span(b));
 	}
+
+	// a type of the DWARF as C ("struct Point *", "int[2][3]", "int (int, ...)")
+	std::string TypeText(DwarfInfo const& info, uint32_t id, int depth = 0) {
+		auto t = info.TypeOf(id);
+		if (!t)
+			return "void";
+		if (depth > 8)
+			return "...";
+		switch (t->Kind) {
+			case DwarfTypeKind::Pointer: return TypeText(info, t->Target, depth + 1) + " *";
+			case DwarfTypeKind::Array: return TypeText(info, t->Target, depth + 1) + "[" + std::to_string(t->Count) + "]";
+			case DwarfTypeKind::Struct: return "struct " + (t->Name.empty() ? std::string("?") : t->Name);
+			case DwarfTypeKind::Union: return "union " + (t->Name.empty() ? std::string("?") : t->Name);
+			case DwarfTypeKind::Enum: return "enum " + (t->Name.empty() ? std::string("?") : t->Name);
+			case DwarfTypeKind::Function:
+			{
+				std::string s = TypeText(info, t->Target, depth + 1) + " (";
+				for (size_t i = 0; i < t->Parameters.size(); i++)
+					s += (i ? ", " : "") + TypeText(info, t->Parameters[i], depth + 1);
+				if (t->Variadic)
+					s += t->Parameters.empty() ? "..." : ", ...";
+				return s + ")";
+			}
+			case DwarfTypeKind::Void: return t->Name.empty() ? "void" : t->Name;
+			default: return t->Name.empty() ? std::format("?{}", t->Size) : t->Name;
+		}
+	}
 }
 
 TEST_CASE("The DWARF 4 of an ELF file", "[elf][dwarf]") {
@@ -190,6 +218,191 @@ TEST_CASE("The DWARF 4 of an ELF file", "[elf][dwarf]") {
 	CHECK(run.HighPc == 0x401050);
 	REQUIRE(info.Sections.size() == 3);
 	CHECK(info.Sections[0].Compression.empty());
+}
+
+namespace {
+	void Sleb(ByteWriter& w, int64_t v) {
+		for (bool more = true; more; ) {
+			uint8_t b = v & 0x7F;
+			v >>= 7;
+			more = !((v == 0 && !(b & 0x40)) || (v == -1 && (b & 0x40)));
+			w.U8(b | (more ? 0x80 : 0));
+		}
+	}
+
+	// the entries of a DWARF 4 unit, which refer to each other by labels (resolved when it is done)
+	struct Entries {
+		ByteWriter Body;
+		std::map<std::string, uint32_t> Labels;
+		std::vector<std::pair<size_t, std::string>> Refs;
+
+		Entries() { Body.U16(4).U32(0).U8(8); }		// version 4, abbreviations at 0, addresses of 8 bytes
+		Entries& Entry(uint8_t abbrev, char const* label = nullptr) {
+			if (label)
+				Labels[label] = (uint32_t)(4 + Body.Bytes.size());	// from the start of the unit
+			Uleb(Body, abbrev);
+			return *this;
+		}
+		Entries& Name(std::string_view s) { CString(Body, s); return *this; }
+		Entries& U8(uint8_t v) { Body.U8(v); return *this; }
+		Entries& Ref(std::string label) { Refs.emplace_back(Body.Bytes.size(), std::move(label)); Body.U32(0); return *this; }
+		// an expression: DW_OP_fbreg N, DW_OP_call_frame_cfa, DW_OP_addr A
+		Entries& Fbreg(int64_t n) {
+			ByteWriter e;
+			e.U8(0x91);
+			Sleb(e, n);
+			Uleb(Body, e.Bytes.size());
+			Body.Bytes.insert(Body.Bytes.end(), e.Bytes.begin(), e.Bytes.end());
+			return *this;
+		}
+		Entries& Addr(uint64_t a) { Uleb(Body, 9); Body.U8(0x03); U64(Body, a); return *this; }
+		Entries& End() { Body.U8(0); return *this; }
+		Bytes Done() {
+			for (auto const& [at, label] : Refs) {
+				auto offset = Labels.at(label);
+				memcpy(Body.Bytes.data() + at, &offset, 4);
+			}
+			ByteWriter info;
+			info.U32((uint32_t)Body.Bytes.size());
+			info.Bytes.insert(info.Bytes.end(), Body.Bytes.begin(), Body.Bytes.end());
+			return info.Bytes;
+		}
+	};
+
+	// an abbreviation: its code, tag, whether it has children, and its attributes (name, form)
+	void Abbrev(ByteWriter& a, uint8_t code, uint16_t tag, bool children, std::initializer_list<std::pair<uint16_t, uint16_t>> attributes) {
+		Uleb(a, code);
+		Uleb(a, tag);
+		a.U8(children ? 1 : 0);
+		for (auto [name, form] : attributes) {
+			Uleb(a, name);
+			Uleb(a, form);
+		}
+		a.U8(0);
+		a.U8(0);
+	}
+}
+
+// The types of the DWARF, the prototypes of the functions, their parameters and variables on the stack, the global variables
+TEST_CASE("The types and variables of DWARF", "[elf][dwarf]") {
+	enum : uint16_t { Name = 0x03, ByteSize = 0x0B, BitSize = 0x0D, ConstValue = 0x1C, UpperBound = 0x2F, MemberLocation = 0x38,
+		Declaration = 0x3C, Encoding = 0x3E, FrameBase = 0x40, Type = 0x49, DataBitOffset = 0x6B, LowPc = 0x11, HighPc = 0x12,
+		Location = 0x02 };
+	enum : uint16_t { String = 0x08, Data1 = 0x0B, Data4 = 0x06, Sdata = 0x0D, Ref4 = 0x13, Addr = 0x01, Exprloc = 0x18, FlagPresent = 0x19 };
+	ByteWriter a;
+	Abbrev(a, 1, 0x11, true, { { Name, String } });
+	Abbrev(a, 2, 0x24, false, { { Name, String }, { ByteSize, Data1 }, { Encoding, Data1 } });
+	Abbrev(a, 3, 0x0F, false, { { Type, Ref4 } });
+	Abbrev(a, 4, 0x26, false, { { Type, Ref4 } });
+	Abbrev(a, 5, 0x13, true, { { Name, String }, { ByteSize, Data1 } });
+	Abbrev(a, 6, 0x0D, false, { { Name, String }, { Type, Ref4 }, { MemberLocation, Data1 } });
+	Abbrev(a, 7, 0x0D, false, { { Name, String }, { Type, Ref4 }, { BitSize, Data1 }, { DataBitOffset, Data1 } });
+	Abbrev(a, 8, 0x16, false, { { Name, String }, { Type, Ref4 } });
+	Abbrev(a, 9, 0x01, true, { { Type, Ref4 } });
+	Abbrev(a, 10, 0x21, false, { { UpperBound, Data1 } });
+	Abbrev(a, 11, 0x04, true, { { Name, String }, { ByteSize, Data1 }, { Type, Ref4 } });
+	Abbrev(a, 12, 0x28, false, { { Name, String }, { ConstValue, Sdata } });
+	Abbrev(a, 13, 0x2E, true, { { Name, String }, { Type, Ref4 }, { LowPc, Addr }, { HighPc, Data4 }, { FrameBase, Exprloc } });
+	Abbrev(a, 14, 0x05, false, { { Name, String }, { Type, Ref4 }, { Location, Exprloc } });
+	Abbrev(a, 15, 0x34, false, { { Name, String }, { Type, Ref4 }, { Location, Exprloc } });
+	Abbrev(a, 16, 0x0B, true, {});
+	Abbrev(a, 17, 0x18, false, {});
+	Abbrev(a, 18, 0x13, false, { { Name, String }, { Declaration, FlagPresent } });
+	Abbrev(a, 19, 0x39, true, { { Name, String } });
+	a.U8(0);
+
+	Entries e;
+	e.Entry(1).Name("types.c");
+	e.Entry(2, "int").Name("int").U8(4).U8(5);
+	e.Entry(2, "char").Name("char").U8(1).U8(6);
+	e.Entry(5, "Point").Name("Point").U8(12);
+	e.Entry(6).Name("x").Ref("int").U8(0);
+	e.Entry(6).Name("y").Ref("int").U8(4);
+	e.Entry(7).Name("flags").Ref("int").U8(3).U8(67);		// 3 bits, from bit 67: the byte at 8, from its bit 3
+	e.End();
+	e.Entry(18, "Point decl").Name("Point");
+	e.Entry(3, "Point*").Ref("Point decl");				// a pointer to the declaration: to the definition
+	e.Entry(4, "const char").Ref("char");
+	e.Entry(3, "const char*").Ref("const char");
+	e.Entry(9, "int[2][3]").Ref("int");
+	e.Entry(10).U8(1);
+	e.Entry(10).U8(2);
+	e.End();
+	e.Entry(11, "Color").Name("Color").U8(4).Ref("int");
+	e.Entry(12).Name("RED").U8(1);
+	e.Entry(12).Name("BLUE").U8(0x7F);						// -1
+	e.End();
+	e.Entry(19).Name("geo");
+	e.Entry(8).Name("Id").Ref("int");
+	e.End();
+	e.Entry(13).Name("Move").Ref("int");
+	U64(e.Body, 0x401000);
+	e.Body.U32(0x40);
+	e.Body.U8(1); e.Body.U8(0x9C);							// DW_OP_call_frame_cfa
+	e.Entry(14).Name("p").Ref("Point*").Fbreg(-24);
+	e.Entry(17);
+	e.Entry(15).Name("matrix").Ref("int[2][3]").Fbreg(-48);
+	e.Entry(16);
+	e.Entry(15).Name("i").Ref("int").Fbreg(-20);
+	e.End();
+	e.Entry(15).Name("counter").Ref("int").Addr(0x404000);	// a static variable of the function
+	e.End();
+	e.Entry(15).Name("g").Ref("const char*").Addr(0x405000);
+	e.End();
+	auto data = BuildElf({ { ".debug_abbrev", a.Bytes }, { ".debug_info", e.Done() } });
+
+	ElfFile elf;
+	REQUIRE(elf.Parse(AsBytes(data)));
+	auto info = ReadDwarf(elf);
+	CHECK(info.Problems.empty());
+
+	auto point = info.TypeByName("Point");
+	auto pt = info.TypeOf(point);
+	REQUIRE(pt);
+	CHECK(pt->Kind == DwarfTypeKind::Struct);
+	CHECK(!pt->Declaration);
+	CHECK(pt->Size == 12);
+	REQUIRE(pt->Fields.size() == 3);
+	CHECK(pt->Fields[1].Name == "y");
+	CHECK(pt->Fields[1].Offset == 4);
+	CHECK(info.TypeOf(pt->Fields[1].Type)->Name == "int");
+	CHECK(pt->Fields[2].Bits == 3);
+	CHECK(pt->Fields[2].Offset == 8);
+	CHECK(pt->Fields[2].BitPosition == 3);
+
+	auto color = info.TypeOf(info.TypeByName("Color"));
+	REQUIRE(color);
+	CHECK(color->Kind == DwarfTypeKind::Enum);
+	CHECK(color->Signed);
+	REQUIRE(color->Values.size() == 2);
+	CHECK(color->Values[1] == std::pair<std::string, uint64_t>{ "BLUE", (uint64_t)-1 });
+	auto id = info.TypeOf(info.TypeByName("geo::Id"));
+	REQUIRE(id);
+	CHECK(id->Kind == DwarfTypeKind::Typedef);
+	CHECK(TypeText(info, id->Target) == "int");
+
+	REQUIRE(info.Functions.size() == 1);
+	auto move = info.FunctionAt(0x401000);
+	REQUIRE(move);
+	CHECK(TypeText(info, move->Type) == "int (struct Point *, ...)");
+	CHECK(info.TypeOf(info.TypeOf(move->Type)->Parameters[0])->Target == point);
+	REQUIRE(move->Parameters.size() == 1);
+	CHECK(move->Parameters[0].Name == "p");
+	CHECK(move->Parameters[0].OnStack);
+	CHECK(move->Parameters[0].CfaOffset == -24);
+	REQUIRE(move->Locals.size() == 2);
+	CHECK(move->Locals[0].Name == "matrix");
+	CHECK(TypeText(info, move->Locals[0].Type) == "int[3][2]");		// (an array of 2 of int[3])
+	CHECK(info.TypeOf(move->Locals[0].Type)->Count == 2);
+	CHECK(move->Locals[0].CfaOffset == -48);
+	CHECK(move->Locals[1].Name == "i");				// (of a block)
+	CHECK(move->Locals[1].CfaOffset == -20);
+
+	REQUIRE(info.Globals.size() == 2);
+	CHECK(info.Globals[0].Name == "counter");
+	CHECK(info.Globals[0].Address == 0x404000);
+	CHECK(info.Globals[1].Name == "g");
+	CHECK(TypeText(info, info.Globals[1].Type) == "char *");
 }
 
 TEST_CASE("DWARF 5: string and address indices", "[elf][dwarf]") {
@@ -360,8 +573,23 @@ TEST_CASE("Dump the debug information of an ELF file", "[.dwarfdump]") {
 		printf("unit v%u %s | %s | %s | %s | %llX-%llX | %u functions\n", u.Version, u.Name.c_str(), u.Producer.c_str(), u.CompDir.c_str(),
 			Narrow(DwarfInfo::LanguageName(u.Language)).c_str(), u.LowPc, u.HighPc, u.Functions);
 	}
+	printf("%zu types\n", info.Dwarf.Types.size());
 	for (size_t i = 0; i < info.Dwarf.Functions.size() && i < 25; i++) {
 		auto const& f = info.Dwarf.Functions[i];
-		printf("fn %llX-%llX %s | %s | line %u\n", f.LowPc, f.HighPc, f.Name.c_str(), f.LinkageName.c_str(), f.Line);
+		printf("fn %llX-%llX %s | %s | line %u | %s\n", f.LowPc, f.HighPc, f.Name.c_str(), f.LinkageName.c_str(), f.Line,
+			TypeText(info.Dwarf, f.Type).c_str());
+		for (auto const* list : { &f.Parameters, &f.Locals })
+			for (auto const& v : *list)
+				printf("   %s %s %s%s @ %s\n", list == &f.Parameters ? "param" : "local", TypeText(info.Dwarf, v.Type).c_str(), v.Name.c_str(),
+					v.Artificial ? " (artificial)" : "", v.OnStack ? std::format("CFA{:+}", v.CfaOffset).c_str() : "?");
 	}
+	for (size_t i = 0; i < info.Dwarf.Types.size(); i++)
+		if (auto const& t = info.Dwarf.Types[i]; (t.Kind == DwarfTypeKind::Struct || t.Kind == DwarfTypeKind::Enum) && !t.Name.empty() && !t.Declaration) {
+			printf("%s (%u bytes)\n", TypeText(info.Dwarf, (uint32_t)i + 1).c_str(), t.Size);
+			for (auto const& f : t.Fields)
+				printf("   +%u %s %s%s\n", f.Offset, TypeText(info.Dwarf, f.Type).c_str(), f.Name.c_str(),
+					f.Bits ? std::format(" : {} (bit {})", f.Bits, f.BitPosition).c_str() : "");
+			for (auto const& [n, v] : t.Values)
+				printf("   %s = %lld\n", n.c_str(), (long long)v);
+		}
 }

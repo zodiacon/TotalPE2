@@ -341,7 +341,8 @@ struct GhidraDecompiler::Impl {
 	// the declaration's calling convention, on x86), and the types of its words ("unsigned __int64", "wchar_t const *",
 	// "class std::exception const &"); false (null) if they are not all known
 	bool ApplyDeclaration(Funcdata* fd);
-	bool DeclarationPieces(std::string const& declaration, PrototypePieces& pieces, std::string& error);
+	// (noReturn: the declaration has __declspec(noreturn): exit, abort)
+	bool DeclarationPieces(std::string const& declaration, PrototypePieces& pieces, std::string& error, bool* noReturn = nullptr);
 	Datatype* DeclaredType(std::string const& text, bool result);
 	void ApplyLocals(Funcdata* fd);
 	std::vector<std::pair<Varnode*, RegisterLocal const*>> RegisterValues(Funcdata* fd) const;
@@ -2571,7 +2572,8 @@ namespace {
 			std::unordered_map<std::string, char const*> map;
 			for (auto declaration : LibraryPrototypes::Declarations) {
 				std::string_view text(declaration);
-				auto end = text.find('(');
+				// (after "__declspec(noreturn) ")
+				auto end = text.find('(', text.substr(0, 11) == "__declspec(" ? text.find(')') + 1 : 0);
 				while (end > 0 && text[end - 1] == ' ')
 					end--;
 				auto start = end;
@@ -2830,7 +2832,7 @@ Datatype* GhidraDecompiler::Impl::DeclaredType(std::string const& text, bool res
 	return base;
 }
 
-bool GhidraDecompiler::Impl::DeclarationPieces(std::string const& declaration, PrototypePieces& pieces, std::string& error) {
+bool GhidraDecompiler::Impl::DeclarationPieces(std::string const& declaration, PrototypePieces& pieces, std::string& error, bool* noReturn) {
 	bool x86 = Arch->getDefaultDataSpace()->getAddrSize() == 4;
 	auto text = Trim(declaration);
 	std::string decorated;		// (the convention of an x86 decorated name)
@@ -2841,6 +2843,13 @@ bool GhidraDecompiler::Impl::DeclarationPieces(std::string const& declaration, P
 			return false;
 		}
 		text = known;
+	}
+	if (noReturn)
+		*noReturn = false;
+	if (StartsWith(text, "__declspec(noreturn) ")) {
+		text = text.substr(21);
+		if (noReturn)
+			*noReturn = true;
 	}
 	auto notOne = [&] {
 		error = "'" + declaration + "' is not a function's declaration";
@@ -2952,11 +2961,13 @@ bool GhidraDecompiler::Impl::ApplyDeclaration(Funcdata* fd) {
 	try {
 		PrototypePieces pieces;
 		std::string error;
-		if (!DeclarationPieces(declaration, pieces, error))
+		bool noReturn = false;
+		if (!DeclarationPieces(declaration, pieces, error, &noReturn))
 			return false;
 		pieces.name = fd->getName();
 		auto& proto = fd->getFuncProto();
 		proto.setPieces(pieces);
+		proto.setNoReturn(noReturn);
 		proto.setInputLock(true);
 		proto.setOutputLock(true);
 		return true;
@@ -4135,6 +4146,7 @@ bool GhidraDecompiler::Decompile(uint64_t address, std::string const& name, std:
 			// The variables of the symbols on the stack that the code of the function does not use (optimized code keeps them in
 			// registers, or a handler of an exception uses them): not shown, nor the decompiler's warning about each (and the name
 			// of one is free for its value in a register)
+			std::unordered_set<std::string> freed;		// their names
 			if (auto known = m_Impl->StackLocals.find(address); known != m_Impl->StackLocals.end() && !known->second.empty()) {
 				std::unordered_set<Symbol*> used;
 				for (auto it = fd->beginLoc(); it != fd->endLoc(); ++it) {
@@ -4153,6 +4165,7 @@ bool GhidraDecompiler::Decompile(uint64_t address, std::string const& name, std:
 				for (auto it = known->second.begin(); it != known->second.end(); )
 					if (!used.count(*it)) {
 						unused.insert("WARNING: Variable defined which should be unmapped: " + (*it)->getName());
+						freed.insert((*it)->getName());
 						scope->removeSymbol(*it);
 						it = known->second.erase(it);
 					}
@@ -4164,6 +4177,37 @@ bool GhidraDecompiler::Decompile(uint64_t address, std::string const& name, std:
 						warnings.push_back(*it);
 				for (auto comment : warnings)
 					arch->commentdb->deleteComment(comment);
+			}
+			// A name the decompiler made unique ("a_00", "a_x00001") while such a variable had it (the value that was stored
+			// in it, named after the parameter of a call it is passed to): that name
+			if (!freed.empty()) {
+				std::vector<std::pair<Symbol*, std::string>> back;
+				auto check = [&](Symbol* sym) {
+					if (!sym)
+						return;
+					auto const& name = sym->getName();
+					auto under = name.rfind('_');
+					if (under == std::string::npos || !freed.count(name.substr(0, under)))
+						return;
+					auto digits = std::string_view(name).substr(under + 1);
+					bool x = !digits.empty() && digits[0] == 'x';
+					if (x)
+						digits.remove_prefix(1);
+					if (digits.size() != (x ? 5u : 2u) || !std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; }))
+						return;
+					std::vector<Symbol*> named;
+					scope->findByName(name.substr(0, under), named);
+					if (named.empty()) {
+						back.emplace_back(sym, name.substr(0, under));
+						freed.erase(name.substr(0, under));
+					}
+				};
+				for (auto it = scope->begin(); it != scope->end(); ++it)
+					check((*it)->getSymbol());
+				for (auto it = scope->beginDynamic(); it != scope->endDynamic(); ++it)
+					check(it->getSymbol());
+				for (auto& [sym, name] : back)
+					scope->renameSymbol(sym, name);
 			}
 			std::vector<std::pair<Symbol*, std::string>> renames;
 			std::unordered_set<std::string> names;

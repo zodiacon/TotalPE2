@@ -2,7 +2,8 @@
 
 // The prototypes of the functions of C libraries (the C runtime, the kernel's, those of the WDK's static libraries) that
 // library signatures name, as their headers declare them: C++ functions have theirs in their decorated names, C functions
-// do not. Each is a declaration with its calling convention (x86 code calls them so; x64 and ARM64 code has one).
+// do not. Each is a declaration with its calling convention (x86 code calls them so; x64 and ARM64 code has one); one
+// that does not return (exit, abort) starts with __declspec(noreturn).
 namespace LibraryPrototypes {
 	inline char const* const Declarations[] = {
 		// memory and strings
@@ -231,10 +232,10 @@ namespace LibraryPrototypes {
 		"errno_t __cdecl _wsplitpath_s(wchar_t const * FullPath, wchar_t * Drive, size_t DriveCount, wchar_t * Dir, size_t DirCount, wchar_t * Filename, size_t FilenameCount, wchar_t * Ext, size_t ExtCount)",
 		"errno_t __cdecl _wmakepath_s(wchar_t * Buffer, size_t BufferCount, wchar_t const * Drive, wchar_t const * Dir, wchar_t const * Filename, wchar_t const * Ext)",
 		// startup and exit
-		"void __cdecl exit(int Code)",
-		"void __cdecl _exit(int Code)",
-		"void __cdecl quick_exit(int Code)",
-		"void __cdecl abort(void)",
+		"__declspec(noreturn) void __cdecl exit(int Code)",
+		"__declspec(noreturn) void __cdecl _exit(int Code)",
+		"__declspec(noreturn) void __cdecl quick_exit(int Code)",
+		"__declspec(noreturn) void __cdecl abort(void)",
 		"void __cdecl _cexit(void)",
 		"void __cdecl _c_exit(void)",
 		"int __cdecl atexit(_PVFV Function)",
@@ -265,7 +266,7 @@ namespace LibraryPrototypes {
 		// the security cookie, the handlers of exceptions, C++
 		"void __cdecl __security_check_cookie(uintptr_t StackCookie)",
 		"void __cdecl __security_init_cookie(void)",
-		"void __cdecl __report_gsfailure(uintptr_t StackCookie)",
+		"__declspec(noreturn) void __cdecl __report_gsfailure(uintptr_t StackCookie)",
 		"void __cdecl __report_rangecheckfailure(void)",
 		"void __cdecl __report_securityfailure(unsigned long FailureCode)",
 		"void __cdecl __raise_securityfailure(void * ExceptionPointers)",
@@ -276,12 +277,12 @@ namespace LibraryPrototypes {
 		"EXCEPTION_DISPOSITION __cdecl __C_specific_handler(void * ExceptionRecord, void * EstablisherFrame, void * ContextRecord, void * DispatcherContext)",
 		"EXCEPTION_DISPOSITION __cdecl __CxxFrameHandler3(void * ExceptionRecord, void * EstablisherFrame, void * ContextRecord, void * DispatcherContext)",
 		"EXCEPTION_DISPOSITION __cdecl __CxxFrameHandler4(void * ExceptionRecord, void * EstablisherFrame, void * ContextRecord, void * DispatcherContext)",
-		"void __cdecl _CxxThrowException(void * ExceptionObject, void * ThrowInfo)",
+		"__declspec(noreturn) void __cdecl _CxxThrowException(void * ExceptionObject, void * ThrowInfo)",
 		"int __cdecl _purecall(void)",
-		"void __cdecl terminate(void)",
-		"void __cdecl __std_terminate(void)",
+		"__declspec(noreturn) void __cdecl terminate(void)",
+		"__declspec(noreturn) void __cdecl __std_terminate(void)",
 		"void __cdecl _invalid_parameter_noinfo(void)",
-		"void __cdecl _invalid_parameter_noinfo_noreturn(void)",
+		"__declspec(noreturn) void __cdecl _invalid_parameter_noinfo_noreturn(void)",
 		"void __cdecl _invalid_parameter(wchar_t const * Expression, wchar_t const * FunctionName, wchar_t const * FileName, unsigned int Line, uintptr_t Reserved)",
 		"void __cdecl _invoke_watson(wchar_t const * Expression, wchar_t const * FunctionName, wchar_t const * FileName, unsigned int Line, uintptr_t Reserved)",
 		"void __cdecl __std_exception_copy(void const * From, void * To)",
@@ -417,7 +418,7 @@ namespace LibraryPrototypes {
 		"int __cdecl dlclose(void * Handle)",
 		// glibc's own: the start of a program, its checks (_FORTIFY_SOURCE: the size of the buffer too), scanf of C99
 		"int __cdecl __libc_start_main(int (*Main)(int, char **, char **), int Argc, char ** Argv, void (*Init)(void), void (*Fini)(void), void (*RtldFini)(void), void * StackEnd)",
-		"void __cdecl __stack_chk_fail(void)",
+		"__declspec(noreturn) void __cdecl __stack_chk_fail(void)",
 		"int * __cdecl __errno_location(void)",
 		"int __cdecl __printf_chk(int Flag, char const * Format, ...)",
 		"int __cdecl __fprintf_chk(FILE * Stream, int Flag, char const * Format, ...)",
@@ -433,9 +434,9 @@ namespace LibraryPrototypes {
 		"int __cdecl __cxa_atexit(void (*Function)(void *), void * Argument, void * DsoHandle)",
 		"void __cdecl __cxa_finalize(void * DsoHandle)",
 		"void * __cdecl __cxa_allocate_exception(size_t Size)",
-		"void __cdecl __cxa_throw(void * Exception, void * Type, void (*Destructor)(void *))",
+		"__declspec(noreturn) void __cdecl __cxa_throw(void * Exception, void * Type, void (*Destructor)(void *))",
 		"void * __cdecl __cxa_begin_catch(void * Exception)",
 		"void __cdecl __cxa_end_catch(void)",
-		"void __cdecl _Unwind_Resume(void * Exception)",
+		"__declspec(noreturn) void __cdecl _Unwind_Resume(void * Exception)",
 	};
 }

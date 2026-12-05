@@ -432,6 +432,7 @@ private:
 		DriverInfo::Framework Framework;
 		std::vector<std::pair<uint64_t, std::string>> FrameworkCallbacks;
 		bool Symbols{ false };		// the types, prototypes and locals of the symbols are asked for
+		bool Dwarf{ false };		// of an ELF file: those of its DWARF
 		std::unique_ptr<GhidraDecompiler> Decompiler;
 		std::string Error;			// why it could not be made
 		std::atomic<bool> Closed{ false };	// the file is closed: nothing more is read or asked
@@ -490,6 +491,10 @@ private:
 	bool IsWindowsFile() const;
 	// the local variables of a function on the stack, from the symbols (of private symbols)
 	bool FunctionLocals(uint64_t va, std::vector<uint64_t> const& instructions, std::vector<GhidraDecompiler::Local>& locals, bool parameters = false) const;
+	// of an ELF file, from its DWARF: a type by its id (DwarfInfo's), the prototype of a function, its variables on the stack
+	bool DescribeDwarfType(uint32_t id, GhidraDecompiler::Type& type) const;
+	bool DwarfPrototype(uint64_t va, uint32_t& type, std::vector<std::string>& parameterNames) const;
+	bool DwarfLocals(uint64_t va, std::vector<GhidraDecompiler::Local>& locals) const;
 	// the frame an x64 function's prologue makes, from its unwind information: its size (what is pushed and allocated), and
 	// the frame register (its CodeView number; 0 if there is none) and its offset from the stack pointer at the entry
 	bool X64Frame(uint32_t rva, uint32_t& size, uint32_t& frameRegister, int64_t& frameOffset) const;

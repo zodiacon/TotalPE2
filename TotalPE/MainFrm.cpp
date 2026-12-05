@@ -3490,6 +3490,8 @@ namespace {
 // the frame the prologue makes tells; and of optimized code, those in registers (x86, x64): where each is at the instructions
 // ('parameters': and those on the stack, in the places the function keeps them: of what a handler of it reaches there)
 bool CMainFrame::FunctionLocals(uint64_t va, std::vector<uint64_t> const& instructions, std::vector<GhidraDecompiler::Local>& locals, bool parameters) const {
+	if (m_Elf)
+		return DwarfLocals(va, locals);
 	if (!m_PE)
 		return false;
 	auto base = m_PE.GetImageBase();
@@ -3603,6 +3605,72 @@ bool CMainFrame::FunctionLocals(uint64_t va, std::vector<uint64_t> const& instru
 			locals.push_back(std::move(local));
 		}
 	}
+	return !locals.empty();
+}
+
+bool CMainFrame::DescribeDwarfType(uint32_t id, GhidraDecompiler::Type& type) const {
+	auto t = m_ElfDebug.Dwarf.TypeOf(id);
+	if (!t)
+		return false;
+	using K = GhidraDecompiler::TypeKind;
+	static K const kinds[] = { K::Unknown, K::Void, K::Integer, K::Boolean, K::Char, K::Float, K::Pointer, K::Array, K::Struct,
+		K::Union, K::Enum, K::Typedef, K::Function };
+	static_assert(_countof(kinds) == (size_t)DwarfTypeKind::Function + 1);
+	type.Kind = kinds[(size_t)t->Kind];
+	type.Name = t->Name;
+	type.Size = t->Size;
+	type.Signed = t->Signed;
+	type.Target = t->Target;
+	type.Count = t->Count;
+	type.Variadic = t->Variadic;
+	type.Parameters = t->Parameters;
+	// (a member without a name, an anonymous union: by its offset)
+	for (auto const& f : t->Fields)
+		type.Fields.push_back({ f.Name.empty() ? std::format("field_0x{:x}", f.Offset) : f.Name, f.Offset, f.Type, f.Bits, f.BitPosition });
+	type.Values = t->Values;
+	// an enum whose values are not all bits is not of flags (a value is shown by its name only)
+	type.Exact = std::ranges::any_of(t->Values, [](auto const& v) { return v.second && (v.second & (v.second - 1)); });
+	// (a declaration only: its size is not known)
+	if (t->Declaration)
+		type.Size = 0;
+	return true;
+}
+
+bool CMainFrame::DwarfPrototype(uint64_t va, uint32_t& type, std::vector<std::string>& parameterNames) const {
+	auto f = m_ElfDebug.Dwarf.FunctionAt(va);
+	if (!f || !f->Type)
+		return false;
+	type = f->Type;
+	parameterNames.clear();
+	for (auto const& p : f->Parameters)
+		parameterNames.push_back(p.Name);
+	return true;
+}
+
+// The parameters (where the code keeps them: unoptimized code stores those in registers on its stack) and the local
+// variables of a function on the stack, by their offsets from the CFA: on x86 and x64 the CFA is above the return address
+bool CMainFrame::DwarfLocals(uint64_t va, std::vector<GhidraDecompiler::Local>& locals) const {
+	auto f = m_ElfDebug.Dwarf.FunctionAt(va);
+	if (!f)
+		return false;
+	auto machine = m_Elf.Machine();
+	int64_t cfa = machine == 62 ? 8 : machine == 3 ? 4 : 0;
+	// a name is one variable for the decompiler: the variables of blocks with the same name at other places get others
+	std::unordered_map<std::string, int64_t> named;
+	for (auto const* list : { &f->Parameters, &f->Locals })
+		for (auto const& v : *list) {
+			if (!v.OnStack || v.Name.empty())
+				continue;
+			auto offset = v.CfaOffset + cfa;
+			auto name = v.Name;
+			for (int n = 2; ; n++) {
+				auto [it, added] = named.try_emplace(name, offset);
+				if (added || it->second == offset)
+					break;
+				name = std::format("{}_{}", v.Name, n);
+			}
+			locals.push_back({ name, v.Type, offset });
+		}
 	return !locals.empty();
 }
 
@@ -3889,6 +3957,13 @@ std::shared_ptr<CMainFrame::DecompilerSession> CMainFrame::ElfDecompiler(std::ws
 		for (auto& imp : imports)
 			session->Imports.push_back({ imp.Slot, std::move(imp.Name), "", "" });
 	}
+	// the DWARF's types: the prototypes of the functions, their variables on the stack, the global variables
+	if (!m_ElfDebug.Dwarf.Types.empty()) {
+		session->Dwarf = true;
+		for (auto const& g : m_ElfDebug.Dwarf.Globals)
+			if (g.Type)
+				session->Globals.push_back({ g.Address, g.Name, g.Type });
+	}
 	return session;
 }
 
@@ -3935,6 +4010,10 @@ GhidraDecompiler* CMainFrame::DecompilerSession::Open(std::string& error) {
 	decompiler->SetTypeSource([this](uint32_t id, GhidraDecompiler::Type& type) {
 		bool known = false;
 		Ask([&] {
+			if (Dwarf) {
+				known = Frame->DescribeDwarfType(id, type);
+				return;
+			}
 			if (Win32Api::IsId(id)) {
 				known = Win32 && Win32->Describe(id, type);
 				// The type of the symbols, if they have it: one type, not two (a local that the symbols type as
@@ -3954,6 +4033,11 @@ GhidraDecompiler* CMainFrame::DecompilerSession::Open(std::string& error) {
 	decompiler->SetPrototypeSource([this](uint64_t va, uint32_t& type, std::vector<std::string>& names) {
 		bool known = false;
 		Ask([&] {
+			// an ELF file: of its DWARF (its imports' are their declarations: LibraryPrototypes.h)
+			if (Frame->m_Elf) {
+				known = Dwarf && Frame->DwarfPrototype(va, type, names);
+				return;
+			}
 			auto import = ImportAt.find(va);
 			if (import != ImportAt.end()) {
 				auto const& imp = Imports[import->second];
@@ -4034,6 +4118,8 @@ GhidraDecompiler* CMainFrame::DecompilerSession::Open(std::string& error) {
 	decompiler->SetTypeNameSource([this](std::string const& name) {
 		uint32_t id = 0;
 		Ask([&] {
+			if (Dwarf)
+				id = Frame->m_ElfDebug.Dwarf.TypeByName(name);
 			if (Symbols && !Stale)
 				id = Frame->TypeIdByName(name);
 			if (!id && Win32)

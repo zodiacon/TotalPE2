@@ -612,6 +612,65 @@ TEST_CASE("The prototype of an import of an ELF file", "[decompiler]") {
 	CHECK_THAT(code, ContainsSubstring("puts(\"Hello\")"));
 }
 
+// A variable of the symbols on the stack that the decompiler does not keep (unoptimized code sets it once): the value it
+// had has its name, not the name made unique ("Buffer_00", of the parameter of puts it is passed to)
+TEST_CASE("The name of a variable on the stack that is not kept", "[decompiler]") {
+	constexpr uint64_t Got = Code + 0x2000;
+	Fixture f("x86:LE:64:default:gcc");
+	f.Image.At(Code)
+		.Bytes({ 0x55, 0x48, 0x89, 0xE5 })				// push rbp; mov rbp, rsp
+		.Bytes({ 0x48, 0x83, 0xEC, 0x10 })				// sub rsp, 10h
+		.Bytes({ 0xB9, 0x10, 0x00, 0x00, 0x00 })		// mov ecx, 10h
+		.Bytes({ 0xBF, 0x10, 0x00, 0x00, 0x00 })		// mov edi, 10h
+		.Bytes({ 0xFF, 0x15 }).Rel32(Got)				// call [malloc]
+		.Bytes({ 0x48, 0x89, 0x45, 0xF8 })				// mov [rbp-8], rax
+		.Bytes({ 0x48, 0x8B, 0x4D, 0xF8 })				// mov rcx, [rbp-8]
+		.Bytes({ 0x48, 0x8B, 0x7D, 0xF8 })				// mov rdi, [rbp-8]
+		.Bytes({ 0xFF, 0x15 }).Rel32(Got + 8)			// call [puts]
+		.Bytes({ 0x48, 0x8B, 0x4D, 0xF8 })				// mov rcx, [rbp-8]
+		.Bytes({ 0x48, 0x8B, 0x7D, 0xF8 })				// mov rdi, [rbp-8]
+		.Bytes({ 0xFF, 0x15 }).Rel32(Got + 16)			// call [free]
+		.Bytes({ 0xC9, 0xC3 });							// leave; ret
+	f.Image.At(Got).U64(0).U64(0).U64(0);
+	std::map<uint64_t, std::string> imports;
+	f.Decompiler.SetDeclarationSource([&](uint64_t address) {
+		auto it = imports.find(address);
+		return it == imports.end() ? std::string() : it->second;
+		});
+	f.Decompiler.SetLocalSource([&](uint64_t address, std::vector<uint64_t> const&, std::vector<GhidraDecompiler::Local>& locals) {
+		if (address != Code)
+			return false;
+		locals = { { "Buffer", 0, -16 } };
+		locals[0].Type = 0;
+		return true;
+		});
+	f.Open();
+	int i = 0;
+	for (auto name : { "malloc", "puts", "free" })
+		imports[f.Decompiler.AddImport(Got + 8 * i++, name)] = name;
+	auto code = f.Decompile(Code, "Run");
+	CHECK_THAT(code, ContainsSubstring("puts(Buffer)"));
+	CHECK_THAT(code, !ContainsSubstring("Buffer_"));
+}
+// A library function that does not return (__declspec(noreturn)): what follows its call is not reached
+TEST_CASE("A call of a function that does not return", "[decompiler]") {
+	constexpr uint64_t Got = Code + 0x2000;
+	Fixture f("x86:LE:64:default:gcc");
+	f.Image.At(Code)
+		.Bytes({ 0x85, 0xFF, 0x75, 0x06 })				// test edi, edi; jne fail
+		.Bytes({ 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 })	// mov eax, 1; ret
+		.Bytes({ 0xFF, 0x15 }).Rel32(Got)				// fail: call [abort]
+		.Bytes({ 0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3 });	// mov eax, 2; ret
+	f.Image.At(Got).U64(0);
+	uint64_t abort = 0;
+	f.Decompiler.SetDeclarationSource([&](uint64_t address) { return address == abort ? std::string("abort") : std::string(); });
+	f.Open();
+	abort = f.Decompiler.AddImport(Got, "abort");
+	auto code = f.Decompile(Code, "Check");
+	CHECK_THAT(code, ContainsSubstring("abort()"));
+	CHECK_THAT(code, !ContainsSubstring("2"));
+}
+
 TEST_CASE("What the decompiler cannot do", "[decompiler]") {
 	SECTION("a language that is not there") {
 		Initialize();

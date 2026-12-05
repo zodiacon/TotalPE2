@@ -9,6 +9,24 @@ namespace {
 	// DWARF constants
 	enum : uint32_t {
 		DW_TAG_compile_unit = 0x11, DW_TAG_subprogram = 0x2E, DW_TAG_partial_unit = 0x3C, DW_TAG_skeleton_unit = 0x4A,
+		DW_TAG_array_type = 0x01, DW_TAG_class_type = 0x02, DW_TAG_enumeration_type = 0x04, DW_TAG_formal_parameter = 0x05,
+		DW_TAG_lexical_block = 0x0B, DW_TAG_member = 0x0D, DW_TAG_pointer_type = 0x0F, DW_TAG_reference_type = 0x10,
+		DW_TAG_structure_type = 0x13, DW_TAG_subroutine_type = 0x15, DW_TAG_typedef = 0x16, DW_TAG_union_type = 0x17,
+		DW_TAG_unspecified_parameters = 0x18, DW_TAG_inheritance = 0x1C, DW_TAG_inlined_subroutine = 0x1D,
+		DW_TAG_ptr_to_member_type = 0x1F, DW_TAG_subrange_type = 0x21, DW_TAG_base_type = 0x24, DW_TAG_const_type = 0x26,
+		DW_TAG_enumerator = 0x28, DW_TAG_variable = 0x34, DW_TAG_volatile_type = 0x35, DW_TAG_restrict_type = 0x37,
+		DW_TAG_namespace = 0x39, DW_TAG_unspecified_type = 0x3B, DW_TAG_rvalue_reference_type = 0x42,
+		DW_TAG_atomic_type = 0x47, DW_TAG_immutable_type = 0x4B,
+
+		DW_AT_location = 0x02, DW_AT_byte_size = 0x0B, DW_AT_bit_offset = 0x0C, DW_AT_bit_size = 0x0D,
+		DW_AT_const_value = 0x1C, DW_AT_upper_bound = 0x2F, DW_AT_artificial = 0x34, DW_AT_count = 0x37,
+		DW_AT_data_member_location = 0x38, DW_AT_declaration = 0x3C, DW_AT_encoding = 0x3E, DW_AT_frame_base = 0x40,
+		DW_AT_type = 0x49, DW_AT_data_bit_offset = 0x6B,
+
+		DW_ATE_boolean = 0x02, DW_ATE_float = 0x04, DW_ATE_signed = 0x05, DW_ATE_signed_char = 0x06, DW_ATE_unsigned = 0x07,
+		DW_ATE_unsigned_char = 0x08, DW_ATE_UTF = 0x10,
+
+		DW_OP_plus_uconst = 0x23, DW_OP_fbreg = 0x91, DW_OP_call_frame_cfa = 0x9C,
 
 		DW_AT_name = 0x03, DW_AT_low_pc = 0x11, DW_AT_high_pc = 0x12, DW_AT_language = 0x13, DW_AT_comp_dir = 0x1B,
 		DW_AT_producer = 0x25, DW_AT_abstract_origin = 0x31, DW_AT_decl_line = 0x3B, DW_AT_external = 0x3F,
@@ -137,9 +155,9 @@ namespace {
 
 	// what an attribute is: a constant, an address, a string... or something to resolve once the bases of the unit are known
 	struct Value {
-		enum Kind { None, Constant, Address, String, StringIndex, AddressIndex, Reference, Flag } Type{ None };
+		enum Kind { None, Constant, Address, String, StringIndex, AddressIndex, Reference, Flag, Block } Type{ None };
 		uint64_t U{};
-		std::string Text;
+		std::string Text;		// of a string; the bytes of a block (an expression: a location)
 		uint32_t Form{};
 	};
 
@@ -158,6 +176,7 @@ namespace {
 			m_Addr = Section("addr");
 			ReadUnits();
 			ResolveNames();
+			ResolveTypes();
 			std::ranges::sort(m_Info.Functions, {}, &DwarfFunction::LowPc);
 		}
 
@@ -256,15 +275,24 @@ namespace {
 			bool HasStrOffsetsBase{}, HasAddrBase{};
 		};
 
+		// a block: its bytes if it is small (an expression); a large one is skipped
+		static void ReadBlock(Reader& r, uint64_t size, Value& v) {
+			if (size <= 64 && r.Has((size_t)size)) {
+				v.Type = Value::Block;
+				v.Text.assign((char const*)r.Data.data() + r.Pos, (size_t)size);
+			}
+			r.Skip(size);
+		}
+
 		// false for a form that is not known (the rest of the unit cannot be read then)
 		bool ReadValue(Reader& r, Unit const& u, uint32_t form, int64_t implicit, Value& v) {
 			v.Form = form;
 			switch (form) {
 				case DW_FORM_addr: v.Type = Value::Address; v.U = r.Unsigned(u.AddressSize); break;
-				case DW_FORM_block1: r.Skip(r.U8()); break;
-				case DW_FORM_block2: r.Skip(r.U16()); break;
-				case DW_FORM_block4: r.Skip(r.U32()); break;
-				case DW_FORM_block: case DW_FORM_exprloc: r.Skip(r.Uleb()); break;
+				case DW_FORM_block1: ReadBlock(r, r.U8(), v); break;
+				case DW_FORM_block2: ReadBlock(r, r.U16(), v); break;
+				case DW_FORM_block4: ReadBlock(r, r.U32(), v); break;
+				case DW_FORM_block: case DW_FORM_exprloc: ReadBlock(r, r.Uleb(), v); break;
 				case DW_FORM_data1: v.Type = Value::Constant; v.U = r.U8(); break;
 				case DW_FORM_data2: v.Type = Value::Constant; v.U = r.U16(); break;
 				case DW_FORM_data4: v.Type = Value::Constant; v.U = r.U32(); break;
@@ -395,14 +423,47 @@ namespace {
 			uint64_t Specification{}, Origin{};
 		};
 
+		// what an entry is in, for its children: the type they are members of, the function whose variables they are, the
+		// scope that qualifies the names of the types in it
+		struct Scope {
+			uint32_t Tag{};
+			uint64_t Offset{};
+			int64_t Type{ -1 };			// an index in Types
+			int64_t Function{ -1 };		// an index in Functions (of a function with code, not inlined in another)
+			std::string Name;
+		};
+
+		// the references of a type to others, by the offsets of their entries (resolved to ids once all are read)
+		struct PendingType {
+			uint64_t Target{};
+			std::vector<uint64_t> Members;		// the types of the fields, or of the parameters
+			std::vector<uint64_t> Dimensions;	// the counts of an array's
+		};
+
+		struct PendingVariables {
+			std::vector<uint64_t> Parameters, Locals;	// their types
+			int64_t FrameBase{ -1 };	// the CFA minus the frame base (-1: the frame base is not one that is known)
+		};
+
+		struct Variable {
+			std::string Name;
+			uint64_t Type{};
+			bool Artificial{};
+		};
+
 		void ReadEntries(Reader& r, Unit& u, AbbreviationTable const& table, uint32_t unitIndex) {
 			bool first = true;
 			std::vector<std::pair<uint32_t, Value>> values;
+			std::vector<Scope> scopes;
 			while (r.Pos < u.End && !r.Bad) {
 				uint64_t offset = r.Pos;
 				auto code = r.Uleb();
-				if (code == 0)
-					continue;	// the end of the children of an entry
+				if (code == 0) {
+					// the end of the children of an entry
+					if (!scopes.empty())
+						scopes.pop_back();
+					continue;
+				}
 				auto it = table.find(code);
 				if (it == table.end()) {
 					m_Info.Problems.push_back(std::format(L"The entry at 0x{:X} has abbreviation {}, which is not in its table", offset, code));
@@ -425,6 +486,25 @@ namespace {
 							return &v;
 					return nullptr;
 				};
+				auto constant = [&](uint32_t name, uint64_t otherwise = 0) {
+					auto v = find(name);
+					return v && v->Type == Value::Constant ? v->U : otherwise;
+				};
+				auto flag = [&](uint32_t name) {
+					auto v = find(name);
+					return v && v->Type == Value::Flag && v->U != 0;
+				};
+				// the type an entry has (the offset of its entry), 0 for none: void
+				auto typeRef = [&]() -> uint64_t {
+					auto v = find(DW_AT_type);
+					return v && v->Type == Value::Reference ? v->U : 0;
+				};
+				auto name = [&]() {
+					auto v = find(DW_AT_name);
+					return v ? Text(*v, u) : std::string();
+				};
+				Scope* parent = scopes.empty() ? nullptr : &scopes.back();
+				Scope scope{ .Tag = abbrev.Tag, .Offset = offset, .Name = parent ? parent->Name : std::string() };
 
 				if (first && (abbrev.Tag == DW_TAG_compile_unit || abbrev.Tag == DW_TAG_partial_unit || abbrev.Tag == DW_TAG_skeleton_unit)) {
 					// the bases first: the other attributes of the unit may need them
@@ -448,43 +528,432 @@ namespace {
 							unit.HasRange = true;
 						}
 					}
+					scope.Name.clear();
 				}
 				first = false;
 
-				if (abbrev.Tag == DW_TAG_subprogram) {
-					std::string name, linkage;
-					if (auto v = find(DW_AT_name))
-						name = Text(*v, u);
-					if (auto v = find(DW_AT_linkage_name); v || (v = find(DW_AT_MIPS_linkage_name)))
-						linkage = Text(*v, u);
-					// the declarations that definitions refer to
-					if (!name.empty() || !linkage.empty())
-						m_Names[offset] = { name, linkage };
-					PendingFunction pending;
-					if (auto v = find(DW_AT_specification); v && v->Type == Value::Reference)
-						pending.Specification = v->U;
-					if (auto v = find(DW_AT_abstract_origin); v && v->Type == Value::Reference)
-						pending.Origin = v->U;
-					if (pending.Specification || pending.Origin)
-						m_References[offset] = pending;
+				// a new type: its index
+				auto newType = [&](DwarfTypeKind kind) {
+					auto index = m_Info.Types.size();
+					auto& t = m_Info.Types.emplace_back();
+					t.Kind = kind;
+					t.Size = (uint32_t)constant(DW_AT_byte_size);
+					m_Pending.push_back({ .Target = typeRef() });
+					m_TypeAt[offset] = (uint32_t)index;
+					scope.Type = (int64_t)index;
+					return index;
+				};
+				auto qualified = [&](std::string const& n) {
+					return n.empty() || scope.Name.empty() ? n : scope.Name + "::" + n;
+				};
+				auto parentType = [&](uint32_t tag) -> DwarfType* {
+					if (!parent || parent->Type < 0 || parent->Tag != tag)
+						return nullptr;
+					return &m_Info.Types[(size_t)parent->Type];
+				};
+				// the variables of the function an entry is in (directly, or in its blocks)
+				auto inFunction = [&]() -> int64_t {
+					return parent && parent->Type < 0 ? parent->Function : -1;
+				};
 
-					if (auto low = find(DW_AT_low_pc)) {
-						DwarfFunction f{ .Name = name, .LinkageName = linkage, .LowPc = Address(*low, u), .Unit = unitIndex };
-						f.HighPc = f.LowPc;
-						if (auto high = find(DW_AT_high_pc))
-							f.HighPc = high->Type == Value::Constant ? f.LowPc + high->U : Address(*high, u);
-						if (auto v = find(DW_AT_external))
-							f.External = v->U != 0;
-						if (auto v = find(DW_AT_decl_line))
-							f.Line = (uint32_t)v->U;
-						m_FunctionEntries.push_back({ m_Info.Functions.size(), offset });
-						m_Info.Functions.push_back(std::move(f));
-						m_Info.Units[unitIndex].Functions++;
+				switch (abbrev.Tag) {
+					case DW_TAG_subprogram:
+					{
+						std::string linkage;
+						auto n = name();
+						if (auto v = find(DW_AT_linkage_name); v || (v = find(DW_AT_MIPS_linkage_name)))
+							linkage = Text(*v, u);
+						// the declarations that definitions refer to
+						if (!n.empty() || !linkage.empty())
+							m_Names[offset] = { n, linkage };
+						PendingFunction pending;
+						if (auto v = find(DW_AT_specification); v && v->Type == Value::Reference)
+							pending.Specification = v->U;
+						if (auto v = find(DW_AT_abstract_origin); v && v->Type == Value::Reference)
+							pending.Origin = v->U;
+						if (pending.Specification || pending.Origin)
+							m_References[offset] = pending;
+						if (auto type = typeRef())
+							m_Returns[offset] = type;
+
+						if (auto low = find(DW_AT_low_pc)) {
+							DwarfFunction f{ .Name = n, .LinkageName = linkage, .LowPc = Address(*low, u), .Unit = unitIndex };
+							f.HighPc = f.LowPc;
+							if (auto high = find(DW_AT_high_pc))
+								f.HighPc = high->Type == Value::Constant ? f.LowPc + high->U : Address(*high, u);
+							f.External = flag(DW_AT_external);
+							if (auto v = find(DW_AT_decl_line))
+								f.Line = (uint32_t)v->U;
+							scope.Function = (int64_t)m_Info.Functions.size();
+							m_FunctionEntries.push_back({ m_Info.Functions.size(), offset });
+							m_Info.Functions.push_back(std::move(f));
+							auto& variables = m_Variables.emplace_back();
+							if (auto v = find(DW_AT_frame_base); v && v->Type == Value::Block)
+								variables.FrameBase = FrameBase(v->Text, u);
+							m_Info.Units[unitIndex].Functions++;
+						}
+						break;
 					}
+
+					case DW_TAG_lexical_block:
+						scope.Function = inFunction();
+						break;
+
+					case DW_TAG_formal_parameter:
+					case DW_TAG_variable:
+					{
+						Variable var{ name(), typeRef(), flag(DW_AT_artificial) };
+						// an instance of an inline function (or a concrete one of an abstract one) has the names and types of
+						// its variables in the abstract one
+						if (auto v = find(DW_AT_abstract_origin); v && v->Type == Value::Reference)
+							if (auto origin = m_VariableAt.find(v->U); origin != m_VariableAt.end()) {
+								if (var.Name.empty())
+									var.Name = origin->second.Name;
+								if (!var.Type)
+									var.Type = origin->second.Type;
+								var.Artificial |= origin->second.Artificial;
+							}
+						// a definition of a static member has its name and type in its declaration
+						if (auto v = find(DW_AT_specification); v && v->Type == Value::Reference)
+							if (auto declared = m_VariableAt.find(v->U); declared != m_VariableAt.end()) {
+								if (var.Name.empty())
+									var.Name = declared->second.Name;
+								if (!var.Type)
+									var.Type = declared->second.Type;
+							}
+						if (!var.Name.empty() || var.Type)
+							m_VariableAt[offset] = var;
+						// at an address (DW_OP_addr; DW_OP_addrx of DWARF 5): a global, or a static variable of a function
+						if (auto v = find(DW_AT_location); v && v->Type == Value::Block && abbrev.Tag == DW_TAG_variable && !var.Name.empty()) {
+							Reader e{ std::span((std::byte const*)v->Text.data(), v->Text.size()), m_Elf.BigEndian() };
+							auto op = e.U8();
+							uint64_t address = 0;
+							if (op == 0x03)		// DW_OP_addr
+								address = e.Unsigned(u.AddressSize);
+							else if (op == 0xA1 || op == 0xFB) {	// DW_OP_addrx, DW_OP_GNU_addr_index
+								Value index{ .Type = Value::AddressIndex, .U = e.Uleb() };
+								address = Address(index, u);
+							}
+							if (address && !e.Bad && e.Pos == e.Data.size()) {
+								auto n = inFunction() >= 0 ? var.Name : qualified(var.Name);
+								m_Globals.push_back(var.Type);
+								m_Info.Globals.push_back({ n, address });
+								break;
+							}
+						}
+						if (auto function = parentType(DW_TAG_subroutine_type); function && abbrev.Tag == DW_TAG_formal_parameter) {
+							function->Parameters.push_back(0);
+							m_Pending[(size_t)parent->Type].Members.push_back(var.Type);
+							break;
+						}
+						auto f = inFunction();
+						if (f < 0 || (abbrev.Tag == DW_TAG_formal_parameter && parent->Tag != DW_TAG_subprogram))
+							break;
+						DwarfVariable dv{ .Name = var.Name, .Artificial = var.Artificial };
+						auto& pending = m_Variables[(size_t)f];
+						if (auto v = find(DW_AT_location); v && v->Type == Value::Block && pending.FrameBase >= 0) {
+							// DW_OP_fbreg N: the frame base plus N
+							Reader e{ std::span((std::byte const*)v->Text.data(), v->Text.size()) };
+							if (e.U8() == DW_OP_fbreg) {
+								auto n = e.Sleb();
+								if (!e.Bad && e.Pos == e.Data.size()) {
+									dv.OnStack = true;
+									dv.CfaOffset = n - pending.FrameBase;
+								}
+							}
+						}
+						auto& function = m_Info.Functions[(size_t)f];
+						if (abbrev.Tag == DW_TAG_formal_parameter) {
+							function.Parameters.push_back(std::move(dv));
+							pending.Parameters.push_back(var.Type);
+						}
+						else if (!find(DW_AT_const_value)) {
+							function.Locals.push_back(std::move(dv));
+							pending.Locals.push_back(var.Type);
+						}
+						break;
+					}
+
+					case DW_TAG_unspecified_parameters:
+						if (auto function = parentType(DW_TAG_subroutine_type))
+							function->Variadic = true;
+						else if (parent && parent->Tag == DW_TAG_subprogram)
+							m_Variadic.insert(parent->Offset);
+						break;
+
+					case DW_TAG_base_type:
+					{
+						auto& t = m_Info.Types[newType(DwarfTypeKind::Integer)];
+						t.Name = name();
+						switch (constant(DW_AT_encoding)) {
+							case DW_ATE_boolean: t.Kind = DwarfTypeKind::Boolean; break;
+							case DW_ATE_float: t.Kind = DwarfTypeKind::Float; break;
+							case DW_ATE_signed: t.Kind = t.Name == "wchar_t" ? DwarfTypeKind::Char : DwarfTypeKind::Integer; break;
+							case DW_ATE_unsigned: t.Signed = false; break;
+							case DW_ATE_signed_char: t.Kind = DwarfTypeKind::Char; break;
+							case DW_ATE_unsigned_char: case DW_ATE_UTF: t.Kind = DwarfTypeKind::Char; t.Signed = false; break;
+							default: t.Kind = DwarfTypeKind::Unknown; break;	// complex, decimal...
+						}
+						break;
+					}
+
+					case DW_TAG_pointer_type:
+					case DW_TAG_reference_type:
+					case DW_TAG_rvalue_reference_type:
+					{
+						auto& t = m_Info.Types[newType(DwarfTypeKind::Pointer)];
+						if (!t.Size)
+							t.Size = u.AddressSize;
+						break;
+					}
+
+					case DW_TAG_ptr_to_member_type:
+					{
+						auto& t = m_Info.Types[newType(DwarfTypeKind::Unknown)];
+						if (!t.Size)
+							t.Size = u.AddressSize;
+						break;
+					}
+
+					case DW_TAG_const_type:
+					case DW_TAG_volatile_type:
+					case DW_TAG_restrict_type:
+					case DW_TAG_atomic_type:
+					case DW_TAG_immutable_type:
+						m_Qualifiers[offset] = typeRef();
+						break;
+
+					case DW_TAG_unspecified_type:
+					{
+						// decltype(nullptr) is a pointer
+						auto n = name();
+						auto& t = m_Info.Types[newType(n.find("nullptr") != std::string::npos ? DwarfTypeKind::Pointer : DwarfTypeKind::Void)];
+						t.Name = n;
+						if (t.Kind == DwarfTypeKind::Pointer && !t.Size)
+							t.Size = u.AddressSize;
+						break;
+					}
+
+					case DW_TAG_typedef:
+						// one of a class (std::vector<int>::size_type) is the type it names: its name is long, and says less
+						if (parent && (parent->Tag == DW_TAG_structure_type || parent->Tag == DW_TAG_class_type || parent->Tag == DW_TAG_union_type))
+							m_Qualifiers[offset] = typeRef();
+						else
+							m_Info.Types[newType(DwarfTypeKind::Typedef)].Name = qualified(name());
+						break;
+
+					case DW_TAG_structure_type:
+					case DW_TAG_class_type:
+					case DW_TAG_union_type:
+					case DW_TAG_enumeration_type:
+					{
+						auto kind = abbrev.Tag == DW_TAG_union_type ? DwarfTypeKind::Union :
+							abbrev.Tag == DW_TAG_enumeration_type ? DwarfTypeKind::Enum : DwarfTypeKind::Struct;
+						auto& t = m_Info.Types[newType(kind)];
+						auto n = name();
+						t.Name = qualified(n);
+						t.Declaration = flag(DW_AT_declaration);
+						if (!n.empty())
+							scope.Name = t.Name;
+						break;
+					}
+
+					case DW_TAG_member:
+					case DW_TAG_inheritance:
+					{
+						auto type = parentType(DW_TAG_structure_type);
+						if (!type && !(type = parentType(DW_TAG_class_type)))
+							type = parentType(DW_TAG_union_type);
+						// (a static member is declared in the type, not in it)
+						if (!type || flag(DW_AT_declaration) || flag(DW_AT_external))
+							break;
+						DwarfType::Field field{ .Name = abbrev.Tag == DW_TAG_inheritance ? std::string() : name() };
+						uint64_t bit = 0;
+						if (auto v = find(DW_AT_data_member_location)) {
+							if (v->Type == Value::Constant)
+								bit = v->U * 8;
+							else if (v->Type == Value::Block) {
+								// DW_OP_plus_uconst N (of DWARF 2)
+								Reader e{ std::span((std::byte const*)v->Text.data(), v->Text.size()) };
+								if (e.U8() != DW_OP_plus_uconst)
+									break;
+								bit = e.Uleb() * 8;
+							}
+							else
+								break;
+						}
+						if (auto bits = constant(DW_AT_bit_size)) {
+							field.Bits = (uint32_t)bits;
+							if (auto v = find(DW_AT_data_bit_offset); v && v->Type == Value::Constant)
+								bit = v->U;		// from the start of the type (DWARF 4)
+							else if (auto old = find(DW_AT_bit_offset); old && old->Type == Value::Constant) {
+								// of DWARF 2 and 3: from the most significant bit of the storage (of its byte size) at the
+								// location (little endian: the bits are from the least significant then)
+								auto storage = constant(DW_AT_byte_size, 4) * 8;
+								bit += storage - old->U - bits;
+							}
+						}
+						field.Offset = (uint32_t)(bit / 8);
+						field.BitPosition = field.Bits ? (uint32_t)(bit % 8) : 0;
+						type->Fields.push_back(std::move(field));
+						m_Pending[(size_t)parent->Type].Members.push_back(typeRef());
+						break;
+					}
+
+					case DW_TAG_enumerator:
+						if (auto type = parentType(DW_TAG_enumeration_type))
+							if (auto v = find(DW_AT_const_value); v && v->Type == Value::Constant)
+								type->Values.emplace_back(name(), v->U);
+						break;
+
+					case DW_TAG_array_type:
+						newType(DwarfTypeKind::Array);
+						break;
+
+					case DW_TAG_subrange_type:
+						if (parentType(DW_TAG_array_type)) {
+							// the count, or the upper bound (C's lower bound is 0); 0 if it has neither (int a[])
+							uint64_t count = constant(DW_AT_count);
+							if (auto v = find(DW_AT_upper_bound); !count && v && v->Type == Value::Constant)
+								count = v->U + 1 - constant(0x22 /* DW_AT_lower_bound */);
+							m_Pending[(size_t)parent->Type].Dimensions.push_back(count);
+						}
+						break;
+
+					case DW_TAG_subroutine_type:
+						newType(DwarfTypeKind::Function);
+						break;
+
+					case DW_TAG_namespace:
+					{
+						auto n = name();
+						scope.Name = qualified(n.empty() ? std::string("(anonymous namespace)") : n);
+						break;
+					}
+
+					case DW_TAG_inlined_subroutine:
+						// its variables are of the inline function
+						break;
 				}
+				if (abbrev.Children)
+					scopes.push_back(std::move(scope));
 			}
 		}
 
+		// the CFA minus the frame base of a function: the CFA itself (of GCC); RBP or EBP (of x86 and x64 code with a frame
+		// pointer: below the return address and the old frame pointer); -1 if it is another
+		int64_t FrameBase(std::string const& expression, Unit const& u) const {
+			if (expression.size() != 1)
+				return -1;
+			auto op = (uint8_t)expression[0];
+			if (op == DW_OP_call_frame_cfa)
+				return 0;
+			auto machine = m_Elf.Machine();
+			if ((machine == 62 && op == 0x56) || (machine == 3 && op == 0x55))	// DW_OP_reg6 (RBP), DW_OP_reg5 (EBP)
+				return 2 * u.AddressSize;
+			return -1;
+		}
+
+		// the id of the type of an entry: the type it is, or what a const, volatile... type is of; a declaration is the
+		// definition of its name, if there is one. 0 (void) if there is none.
+		uint32_t TypeId(uint64_t offset) const {
+			for (int hop = 0; hop < 16 && offset; hop++) {
+				if (auto q = m_Qualifiers.find(offset); q != m_Qualifiers.end()) {
+					offset = q->second;
+					continue;
+				}
+				auto t = m_TypeAt.find(offset);
+				if (t == m_TypeAt.end())
+					return 0;
+				auto index = t->second;
+				if (index < m_Definition.size() && m_Definition[index])
+					return m_Definition[index];
+				return index + 1;
+			}
+			return 0;
+		}
+
+		void ResolveTypes() {
+			// the declarations of structs, unions and enums: their definitions (by name)
+			auto count = m_Info.Types.size();
+			m_Definition.assign(count, 0);
+			std::unordered_map<std::string, uint32_t> definitions;
+			auto key = [](DwarfType const& t) { return std::to_string((int)t.Kind) + ' ' + t.Name; };
+			for (size_t i = 0; i < count; i++) {
+				auto const& t = m_Info.Types[i];
+				if (!t.Declaration && !t.Name.empty() && (t.Kind == DwarfTypeKind::Struct || t.Kind == DwarfTypeKind::Union || t.Kind == DwarfTypeKind::Enum))
+					definitions.try_emplace(key(t), (uint32_t)i + 1);
+			}
+			for (size_t i = 0; i < count; i++)
+				if (auto const& t = m_Info.Types[i]; t.Declaration && !t.Name.empty())
+					if (auto d = definitions.find(key(t)); d != definitions.end())
+						m_Definition[i] = d->second;
+
+			for (size_t i = 0; i < count; i++) {
+				auto& pending = m_Pending[i];
+				auto target = TypeId(pending.Target);
+				auto& t = m_Info.Types[i];
+				for (size_t m = 0; m < pending.Members.size(); m++) {
+					auto id = TypeId(pending.Members[m]);
+					if (t.Kind == DwarfTypeKind::Function && m < t.Parameters.size())
+						t.Parameters[m] = id;
+					else if (m < t.Fields.size())
+						t.Fields[m].Type = id;
+				}
+				if (t.Kind == DwarfTypeKind::Array && !pending.Dimensions.empty()) {
+					// int a[2][3]: an array of 2 arrays of 3
+					for (size_t d = pending.Dimensions.size(); d-- > 1; ) {
+						DwarfType inner{ .Kind = DwarfTypeKind::Array, .Target = target, .Count = (uint32_t)pending.Dimensions[d] };
+						m_Info.Types.push_back(std::move(inner));
+						target = (uint32_t)m_Info.Types.size();
+					}
+					m_Info.Types[i].Count = (uint32_t)pending.Dimensions[0];
+				}
+				auto& type = m_Info.Types[i];
+				type.Target = target;
+				// (a base class has the name of its type)
+				for (auto& f : type.Fields)
+					if (f.Name.empty())
+						if (auto base = m_Info.TypeOf(f.Type); base && base->Kind == DwarfTypeKind::Struct)
+							f.Name = base->Name.substr(base->Name.rfind(':') == std::string::npos ? 0 : base->Name.rfind(':') + 1);
+				if (type.Kind == DwarfTypeKind::Enum) {
+					// signed if what it is of is (or, if that is not known, if a value is negative)
+					auto of = m_Info.TypeOf(target);
+					for (int hop = 0; hop < 8 && of && of->Kind == DwarfTypeKind::Typedef; hop++)
+						of = m_Info.TypeOf(of->Target);
+					type.Signed = of ? of->Signed : std::ranges::any_of(type.Values, [&](auto& v) {
+						return type.Size && type.Size < 8 ? (v.second >> (type.Size * 8 - 1)) & 1 : (int64_t)v.second < 0;
+						});
+				}
+			}
+
+			for (size_t g = 0; g < m_Globals.size(); g++)
+				m_Info.Globals[g].Type = TypeId(m_Globals[g]);
+
+			// the prototypes of the functions: what they return (their declaration's, if it is there), their parameters
+			for (auto [index, offset] : m_FunctionEntries) {
+				auto& f = m_Info.Functions[index];
+				auto& pending = m_Variables[index];
+				DwarfType prototype{ .Kind = DwarfTypeKind::Function };
+				for (int hop = 0; hop < 4; hop++) {
+					if (auto r = m_Returns.find(offset); r != m_Returns.end() && !prototype.Target)
+						prototype.Target = TypeId(r->second);
+					prototype.Variadic |= m_Variadic.contains(offset);
+					auto ref = m_References.find(offset);
+					if (ref == m_References.end())
+						break;
+					offset = ref->second.Specification ? ref->second.Specification : ref->second.Origin;
+				}
+				for (size_t p = 0; p < f.Parameters.size(); p++) {
+					f.Parameters[p].Type = TypeId(pending.Parameters[p]);
+					prototype.Parameters.push_back(f.Parameters[p].Type);
+				}
+				for (size_t l = 0; l < f.Locals.size(); l++)
+					f.Locals[l].Type = TypeId(pending.Locals[l]);
+				m_Info.Types.push_back(std::move(prototype));
+				f.Type = (uint32_t)m_Info.Types.size();
+			}
+		}
 		// a definition without a name has it in its declaration (DW_AT_specification), or in the inline function it is
 		// an instance of (DW_AT_abstract_origin), which may have it in its declaration in turn
 		void ResolveNames() {
@@ -513,6 +982,15 @@ namespace {
 		std::unordered_map<uint64_t, std::pair<std::string, std::string>> m_Names;
 		std::unordered_map<uint64_t, PendingFunction> m_References;
 		std::vector<std::pair<size_t, uint64_t>> m_FunctionEntries;	// a function, and the offset of its entry
+		std::vector<PendingType> m_Pending;							// of each type (by index)
+		std::unordered_map<uint64_t, uint32_t> m_TypeAt;			// the entry of a type: its index
+		std::unordered_map<uint64_t, uint64_t> m_Qualifiers;		// a const, volatile... type: the entry of its type
+		std::vector<uint32_t> m_Definition;							// of a declaration (by index): the id of its definition
+		std::vector<PendingVariables> m_Variables;					// of each function
+		std::unordered_map<uint64_t, Variable> m_VariableAt;		// the variables and parameters by their entries
+		std::unordered_map<uint64_t, uint64_t> m_Returns;			// of a function's entry: the entry of what it returns
+		std::unordered_set<uint64_t> m_Variadic;					// the entries of functions with "..."
+		std::vector<uint64_t> m_Globals;							// the types of the globals
 	};
 }
 
@@ -677,4 +1155,23 @@ std::wstring DwarfInfo::UnitTypeName(uint8_t type) {
 		case 6: return L"Split Type";
 	}
 	return std::to_wstring(type);
+}
+
+DwarfFunction const* DwarfInfo::FunctionAt(uint64_t address) const {
+	auto it = std::ranges::lower_bound(Functions, address, {}, &DwarfFunction::LowPc);
+	return it != Functions.end() && it->LowPc == address ? &*it : nullptr;
+}
+
+uint32_t DwarfInfo::TypeByName(std::string const& name) const {
+	uint32_t declared = 0;
+	for (size_t i = 0; i < Types.size(); i++) {
+		auto const& t = Types[i];
+		if (t.Name != name || (t.Kind != DwarfTypeKind::Struct && t.Kind != DwarfTypeKind::Union && t.Kind != DwarfTypeKind::Enum && t.Kind != DwarfTypeKind::Typedef))
+			continue;
+		if (!t.Declaration)
+			return (uint32_t)i + 1;
+		if (!declared)
+			declared = (uint32_t)i + 1;
+	}
+	return declared;
 }
