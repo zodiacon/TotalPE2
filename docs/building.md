@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - **Visual Studio 2026** with the C++ desktop workload (toolset v145). The code is C++20.
-- **[vcpkg](https://vcpkg.io)** in classic mode, triplet `x64-windows-static`
+- **[vcpkg](https://vcpkg.io)**, integrated with MSBuild (`vcpkg integrate install`). The build uses its manifest mode, with the triplet `x64-windows-static`.
 - **Git**, with submodules
 
 ## Steps
@@ -16,11 +16,7 @@
 
    In an existing clone, run `git submodule update --init`.
 
-2. Install the dependencies:
-
-   ```
-   vcpkg install lief capstone scintilla lexilla wil nlohmann-json catch2 webview2 yara[dotnet] --triplet x64-windows-static
-   ```
+2. The dependencies are listed in `vcpkg.json`: capstone, Catch2, Detours, Lexilla, LIEF, nlohmann-json, Scintilla, WebView2, WIL, YARA (with its `dotnet` module) and zlib. The first build installs them into `vcpkg_installed`, which takes a while. There is nothing to install by hand. Only these libraries are linked, so packages installed in your vcpkg root for other projects do not interfere. In classic mode, every library installed for the triplet was linked: wxWidgets' copy of Lexilla, for example, clashed with this one (LNK2005).
 
 3. Download the Win32 metadata (see below):
 

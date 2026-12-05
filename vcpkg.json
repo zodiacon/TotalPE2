@@ -1,0 +1,26 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "totalpe",
+  "version-string": "3.0.1",
+  "description": "TotalPE: a viewer of PE, COFF, library and ELF files",
+  "builtin-baseline": "577fda3d913263b81bcc78412d82d025ad31b516",
+  "dependencies": [
+    {
+      "name": "capstone",
+      "features": [ "arm64", "x86" ]
+    },
+    "catch2",
+    "detours",
+    "lexilla",
+    "lief",
+    "nlohmann-json",
+    "scintilla",
+    "webview2",
+    "wil",
+    {
+      "name": "yara",
+      "features": [ "dotnet" ]
+    },
+    "zlib"
+  ]
+}

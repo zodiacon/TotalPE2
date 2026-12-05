@@ -1,0 +1,16 @@
+<Project>
+  <!-- vcpkg in manifest mode: the dependencies are those of vcpkg.json, installed into vcpkg_installed
+       by the first build, and only they are linked (not everything installed in the vcpkg root) -->
+  <PropertyGroup>
+    <VcpkgEnableManifest>true</VcpkgEnableManifest>
+    <!-- the static triplet (x64-windows-static) for the projects that do not choose (those of WTLHelper),
+         so the dependencies are not installed a second time for x64-windows -->
+    <VcpkgUseStatic Condition="'$(VcpkgUseStatic)' == ''">true</VcpkgUseStatic>
+  </PropertyGroup>
+  <!-- atlres.h, which the .rc files include, from the WTL of the WTLHelper submodule (as the code's WTL headers are) -->
+  <ItemDefinitionGroup>
+    <ResourceCompile>
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)WTLHelper\WTL;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ResourceCompile>
+  </ItemDefinitionGroup>
+</Project>

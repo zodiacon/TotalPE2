@@ -186,7 +186,7 @@
       <PreprocessorDefinitions>WIN32;_WINDOWS;STRICT;_DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
-      <AdditionalIncludeDirectories>..\Decompiler;..\Win32ApiUI;..\Win32MetaCore;..\WTLHelper\TreeListView\include;..\WTLHelper\WTLDock\include;..\WTLHelper\WTLHelper;..\WTLHelper\WTL;..\WTLHelper\NodeGraphControl\include;..\PECore;..\HexControl;..\DiaHelper;..\Scintilla\Include;..\Lexilla\lexers;..\Lexilla\Include;..\Lexilla\lexlib</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>..\Decompiler;..\Win32ApiUI;..\Win32MetaCore;..\WTLHelper\TreeListView\include;..\WTLHelper\WTLDock\include;..\WTLHelper\WTLHelper;..\WTLHelper\WTL;..\WTLHelper\NodeGraphControl\include;..\PECore;..\HexControl;..\DiaHelper</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -219,7 +219,7 @@
       <PreprocessorDefinitions>WIN32;_WINDOWS;STRICT;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
-      <AdditionalIncludeDirectories>..\Decompiler;..\Win32ApiUI;..\Win32MetaCore;..\WTLHelper\TreeListView\include;..\WTLHelper\WTLDock\include;..\WTLHelper\WTLHelper;..\WTLHelper\WTL;..\WTLHelper\NodeGraphControl\include;..\PECore;..\HexControl;..\DiaHelper;..\Scintilla\Include;..\Lexilla\lexers;..\Lexilla\Include;..\Lexilla\lexlib</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>..\Decompiler;..\Win32ApiUI;..\Win32MetaCore;..\WTLHelper\TreeListView\include;..\WTLHelper\WTLDock\include;..\WTLHelper\WTLHelper;..\WTLHelper\WTL;..\WTLHelper\NodeGraphControl\include;..\PECore;..\HexControl;..\DiaHelper</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -255,7 +255,7 @@
       <PreprocessorDefinitions>WIN32;_WINDOWS;STRICT;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
-      <AdditionalIncludeDirectories>..\Decompiler;..\Win32ApiUI;..\Win32MetaCore;..\WTLHelper\TreeListView\include;..\WTLHelper\WTLDock\include;..\WTLHelper\WTLHelper;..\WTLHelper\WTL;..\WTLHelper\NodeGraphControl\include;..\PECore;..\HexControl;..\DiaHelper;..\Scintilla\Include;..\Lexilla\lexers;..\Lexilla\Include;..\Lexilla\lexlib</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>..\Decompiler;..\Win32ApiUI;..\Win32MetaCore;..\WTLHelper\TreeListView\include;..\WTLHelper\WTLDock\include;..\WTLHelper\WTLHelper;..\WTLHelper\WTL;..\WTLHelper\NodeGraphControl\include;..\PECore;..\HexControl;..\DiaHelper</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
