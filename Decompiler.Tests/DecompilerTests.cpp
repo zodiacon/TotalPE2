@@ -652,6 +652,48 @@ TEST_CASE("The name of a variable on the stack that is not kept", "[decompiler]"
 	CHECK_THAT(code, ContainsSubstring("puts(Buffer)"));
 	CHECK_THAT(code, !ContainsSubstring("Buffer_"));
 }
+// A variable in a register whose range starts after the instruction that puts it there (DWARF's: where it is bound): with
+// approximate ranges, the instruction before is looked for (a copy of what a call returns)
+TEST_CASE("A variable in a register of approximate ranges", "[decompiler]") {
+	constexpr uint64_t Got = Code + 0x2000;
+	Fixture f("x86:LE:64:default:gcc");
+	f.Image.At(Code)
+		.Bytes({ 0x53 })								// push rbx
+		.Bytes({ 0xBF, 0x10, 0x00, 0x00, 0x00 })		// mov edi, 10h
+		.Bytes({ 0xFF, 0x15 }).Rel32(Got)				// call [malloc]
+		.Bytes({ 0x48, 0x89, 0xC3 })					// mov rbx, rax
+		.Bytes({ 0xBF, 0x02, 0x00, 0x00, 0x00 })		// mov edi, 2
+		.Bytes({ 0x48, 0x89, 0xDF })					// +14h: mov rdi, rbx
+		.Bytes({ 0xFF, 0x15 }).Rel32(Got + 8)			// call [puts]
+		.Bytes({ 0x48, 0x89, 0xDF })					// mov rdi, rbx
+		.Bytes({ 0xFF, 0x15 }).Rel32(Got + 16)			// call [free]
+		.Bytes({ 0x5B, 0xC3 });							// +26h: pop rbx; ret
+	f.Image.At(Got).U64(0).U64(0).U64(0);
+	std::map<uint64_t, std::string> imports;
+	f.Decompiler.SetDeclarationSource([&](uint64_t address) {
+		auto it = imports.find(address);
+		return it == imports.end() ? std::string() : it->second;
+		});
+	bool approximate = GENERATE(true, false);
+	f.Decompiler.SetTypeSource(Describe);
+	f.Decompiler.SetLocalSource([&](uint64_t address, std::vector<uint64_t> const&, std::vector<GhidraDecompiler::Local>& locals) {
+		if (address != Code)
+			return false;
+		GhidraDecompiler::Local text{ "text", 3, 0, "RBX", { { Code + 0x14, Code + 0x26 } } };		// (a POINT *)
+		text.Approximate = approximate;
+		locals = { text };
+		return true;
+		});
+	f.Open();
+	int i = 0;
+	for (auto name : { "malloc", "puts", "free" })
+		imports[f.Decompiler.AddImport(Got + 8 * i++, name)] = name;
+	auto code = f.Decompile(Code, "Run");
+	INFO(code);
+	// (not of approximate ranges: the instruction before the range does not set it)
+	CHECK((code.find("text = malloc") != std::string::npos) == approximate);
+}
+
 // A library function that does not return (__declspec(noreturn)): what follows its call is not reached
 TEST_CASE("A call of a function that does not return", "[decompiler]") {
 	constexpr uint64_t Got = Code + 0x2000;

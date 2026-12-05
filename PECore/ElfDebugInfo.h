@@ -71,13 +71,19 @@ struct DwarfType {
 };
 
 // A parameter or a local variable of a function, and where it is: on the stack (at an offset from the CFA, the stack
-// pointer before the call that entered the function), or somewhere else (a register, a location list: not known here)
+// pointer before the call that entered the function), in registers (of optimized code: in which at which addresses), or
+// somewhere else (not known here: a value that is computed, pieces...)
 struct DwarfVariable {
+	struct Range {
+		uint64_t Begin{}, End{};	// [Begin, End): from the instruction after the one that puts it there
+		uint16_t Register{};		// its DWARF number (of x64: 0 RAX, 1 RDX, 2 RCX, 3 RBX, 4 RSI, 5 RDI...)
+	};
 	std::string Name;
 	uint32_t Type{};
 	bool OnStack{ false };
 	int64_t CfaOffset{};
 	bool Artificial{ false };		// made by the compiler ("this")
+	std::vector<Range> InRegisters;
 };
 
 struct DwarfFunction {

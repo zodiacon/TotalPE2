@@ -21,7 +21,7 @@ namespace {
 		DW_AT_location = 0x02, DW_AT_byte_size = 0x0B, DW_AT_bit_offset = 0x0C, DW_AT_bit_size = 0x0D,
 		DW_AT_const_value = 0x1C, DW_AT_upper_bound = 0x2F, DW_AT_artificial = 0x34, DW_AT_count = 0x37,
 		DW_AT_data_member_location = 0x38, DW_AT_declaration = 0x3C, DW_AT_encoding = 0x3E, DW_AT_frame_base = 0x40,
-		DW_AT_type = 0x49, DW_AT_data_bit_offset = 0x6B,
+		DW_AT_type = 0x49, DW_AT_data_bit_offset = 0x6B, DW_AT_loclists_base = 0x8C,
 
 		DW_ATE_boolean = 0x02, DW_ATE_float = 0x04, DW_ATE_signed = 0x05, DW_ATE_signed_char = 0x06, DW_ATE_unsigned = 0x07,
 		DW_ATE_unsigned_char = 0x08, DW_ATE_UTF = 0x10,
@@ -155,7 +155,7 @@ namespace {
 
 	// what an attribute is: a constant, an address, a string... or something to resolve once the bases of the unit are known
 	struct Value {
-		enum Kind { None, Constant, Address, String, StringIndex, AddressIndex, Reference, Flag, Block } Type{ None };
+		enum Kind { None, Constant, Address, String, StringIndex, AddressIndex, Reference, Flag, Block, LocListIndex } Type{ None };
 		uint64_t U{};
 		std::string Text;		// of a string; the bytes of a block (an expression: a location)
 		uint32_t Form{};
@@ -174,6 +174,8 @@ namespace {
 			m_LineStr = Section("line_str");
 			m_StrOffsets = Section("str_offsets");
 			m_Addr = Section("addr");
+			m_Loc = Section("loc");
+			m_Loclists = Section("loclists");
 			ReadUnits();
 			ResolveNames();
 			ResolveTypes();
@@ -271,9 +273,139 @@ namespace {
 			uint64_t Start{}, End{};
 			uint16_t Version{};
 			uint8_t OffsetSize{ 4 }, AddressSize{ 8 };
-			uint64_t StrOffsetsBase{}, AddrBase{};
-			bool HasStrOffsetsBase{}, HasAddrBase{};
+			uint64_t StrOffsetsBase{}, AddrBase{}, LoclistsBase{};
+			bool HasStrOffsetsBase{}, HasAddrBase{}, HasLoclistsBase{};
+			uint64_t BaseAddress{};		// the unit's low PC: what the addresses of location lists are relative to
 		};
+
+		// where a variable is by an expression: in a register (DW_OP_regN, DW_OP_regx N), on the stack (DW_OP_fbreg N, with a
+		// frame base that is known: by its offset from the CFA), or neither
+		struct Place {
+			int Register{ -1 };
+			bool Stack{ false };
+			int64_t Offset{};
+		};
+
+		static Place PlaceOf(std::string_view expression, int64_t frameBase) {
+			Place place;
+			Reader e{ std::span((std::byte const*)expression.data(), expression.size()) };
+			auto op = e.U8();
+			if (op >= 0x50 && op <= 0x6F) {		// DW_OP_reg0 - DW_OP_reg31
+				if (e.Pos == e.Data.size())
+					place.Register = op - 0x50;
+			}
+			else if (op == 0x90) {				// DW_OP_regx
+				auto reg = e.Uleb();
+				if (!e.Bad && e.Pos == e.Data.size() && reg < 0x10000)
+					place.Register = (int)reg;
+			}
+			else if (op == DW_OP_fbreg && frameBase >= 0) {
+				auto n = e.Sleb();
+				if (!e.Bad && e.Pos == e.Data.size()) {
+					place.Stack = true;
+					place.Offset = n - frameBase;
+				}
+			}
+			return place;
+		}
+
+		// The entries of a location list (of .debug_loclists, DWARF 5; of .debug_loc before): the range of addresses of
+		// each, and its expression
+		void LocationList(Value const& v, Unit const& u, std::function<void(uint64_t, uint64_t, std::string_view)> const& entry) {
+			bool five = u.Version >= 5;
+			auto const& data = five ? m_Loclists : m_Loc;
+			uint64_t offset = v.U;
+			if (v.Type == Value::LocListIndex) {
+				// by its index in the offsets after the header of the unit's list table, relative to them
+				uint64_t base = u.HasLoclistsBase ? u.LoclistsBase : (u.OffsetSize == 8 ? 20 : 12);
+				Reader r{ data, m_Elf.BigEndian() };
+				r.Pos = (size_t)std::min<uint64_t>(base + v.U * u.OffsetSize, data.size());
+				offset = base + r.Unsigned(u.OffsetSize);
+				if (r.Bad)
+					return;
+			}
+			if (offset >= data.size())
+				return;
+			Reader r{ data, m_Elf.BigEndian(), (size_t)offset };
+			uint64_t base = u.BaseAddress;
+			auto expression = [&](size_t size) {
+				if (!r.Has(size)) {
+					r.Bad = true;
+					return std::string_view();
+				}
+				std::string_view e((char const*)data.data() + r.Pos, size);
+				r.Pos += size;
+				return e;
+			};
+			auto address = [&](uint64_t index) {
+				return Address(Value{ .Type = Value::AddressIndex, .U = index }, u);
+			};
+			for (int n = 0; n < 100000 && !r.Bad; n++) {
+				if (!five) {
+					uint64_t begin = r.Unsigned(u.AddressSize), end = r.Unsigned(u.AddressSize);
+					if (begin == 0 && end == 0)
+						return;
+					if (begin == (u.AddressSize == 4 ? 0xFFFFFFFFULL : ~0ULL)) {	// a base address
+						base = end;
+						continue;
+					}
+					auto e = expression(r.U16());
+					entry(base + begin, base + end, e);
+					continue;
+				}
+				switch (r.U8()) {
+					case 0:		// DW_LLE_end_of_list
+						return;
+					case 1:		// DW_LLE_base_addressx
+						base = address(r.Uleb());
+						break;
+					case 2:		// DW_LLE_startx_endx
+					{
+						auto begin = address(r.Uleb()), end = address(r.Uleb());
+						entry(begin, end, expression((size_t)r.Uleb()));
+						break;
+					}
+					case 3:		// DW_LLE_startx_length
+					{
+						auto begin = address(r.Uleb());
+						auto length = r.Uleb();
+						entry(begin, begin + length, expression((size_t)r.Uleb()));
+						break;
+					}
+					case 4:		// DW_LLE_offset_pair
+					{
+						auto begin = r.Uleb(), end = r.Uleb();
+						entry(base + begin, base + end, expression((size_t)r.Uleb()));
+						break;
+					}
+					case 5:		// DW_LLE_default_location (elsewhere: not a range)
+						expression((size_t)r.Uleb());
+						break;
+					case 6:		// DW_LLE_base_address
+						base = r.Unsigned(u.AddressSize);
+						break;
+					case 7:		// DW_LLE_start_end
+					{
+						auto begin = r.Unsigned(u.AddressSize), end = r.Unsigned(u.AddressSize);
+						entry(begin, end, expression((size_t)r.Uleb()));
+						break;
+					}
+					case 8:		// DW_LLE_start_length
+					{
+						auto begin = r.Unsigned(u.AddressSize);
+						auto length = r.Uleb();
+						entry(begin, begin + length, expression((size_t)r.Uleb()));
+						break;
+					}
+					case 9:		// DW_LLE_GNU_view_pair (GCC's: the views of the next entry)
+						r.Uleb();
+						r.Uleb();
+						break;
+					default:
+						return;
+				}
+			}
+		}
 
 		// a block: its bytes if it is small (an expression); a large one is skipped
 		static void ReadBlock(Reader& r, uint64_t size, Value& v) {
@@ -329,7 +461,8 @@ namespace {
 				case DW_FORM_ref_sup8: r.Skip(8); break;
 				case DW_FORM_GNU_ref_alt: r.Unsigned(u.OffsetSize); break;
 				case DW_FORM_sec_offset: v.Type = Value::Constant; v.U = r.Unsigned(u.OffsetSize); break;
-				case DW_FORM_loclistx: case DW_FORM_rnglistx: r.Uleb(); break;
+				case DW_FORM_loclistx: v.Type = Value::LocListIndex; v.U = r.Uleb(); break;
+				case DW_FORM_rnglistx: r.Uleb(); break;
 				case DW_FORM_indirect:
 				{
 					auto actual = (uint32_t)r.Uleb();
@@ -512,6 +645,8 @@ namespace {
 						u.StrOffsetsBase = v->U, u.HasStrOffsetsBase = true;
 					if (auto v = find(DW_AT_addr_base); v || (v = find(DW_AT_GNU_addr_base)))
 						u.AddrBase = v->U, u.HasAddrBase = true;
+				if (auto v = find(DW_AT_loclists_base))
+					u.LoclistsBase = v->U, u.HasLoclistsBase = true;
 					auto& unit = m_Info.Units[unitIndex];
 					if (auto v = find(DW_AT_name))
 						unit.Name = Text(*v, u);
@@ -522,7 +657,7 @@ namespace {
 					if (auto v = find(DW_AT_language))
 						unit.Language = (uint32_t)v->U;
 					if (auto low = find(DW_AT_low_pc)) {
-						unit.LowPc = Address(*low, u);
+						unit.LowPc = u.BaseAddress = Address(*low, u);
 						if (auto high = find(DW_AT_high_pc)) {
 							unit.HighPc = high->Type == Value::Constant ? unit.LowPc + high->U : Address(*high, u);
 							unit.HasRange = true;
@@ -651,18 +786,40 @@ namespace {
 							break;
 						DwarfVariable dv{ .Name = var.Name, .Artificial = var.Artificial };
 						auto& pending = m_Variables[(size_t)f];
-						if (auto v = find(DW_AT_location); v && v->Type == Value::Block && pending.FrameBase >= 0) {
-							// DW_OP_fbreg N: the frame base plus N
-							Reader e{ std::span((std::byte const*)v->Text.data(), v->Text.size()) };
-							if (e.U8() == DW_OP_fbreg) {
-								auto n = e.Sleb();
-								if (!e.Bad && e.Pos == e.Data.size()) {
+						auto& function = m_Info.Functions[(size_t)f];
+						if (auto v = find(DW_AT_location)) {
+							if (v->Type == Value::Block) {
+								// in one place: on the stack, or in a register throughout the function
+								auto place = PlaceOf(v->Text, pending.FrameBase);
+								if (place.Stack) {
 									dv.OnStack = true;
-									dv.CfaOffset = n - pending.FrameBase;
+									dv.CfaOffset = place.Offset;
+								}
+								else if (place.Register >= 0)
+									dv.InRegisters.push_back({ function.LowPc, function.HighPc, (uint16_t)place.Register });
+							}
+							else if (v->Type == Value::LocListIndex || (v->Type == Value::Constant &&
+								(v->Form == DW_FORM_sec_offset || v->Form == DW_FORM_data4 || v->Form == DW_FORM_data8))) {
+								// in places that change (optimized code): those in registers, and the place on the stack if it
+								// has one (the same one each time it is there)
+								int64_t stack = 0;
+								int stackPlaces = 0;
+								bool sameStack = true;
+								LocationList(*v, u, [&](uint64_t begin, uint64_t end, std::string_view expression) {
+									auto place = PlaceOf(expression, pending.FrameBase);
+									if (place.Register >= 0 && begin < end)
+										dv.InRegisters.push_back({ begin, end, (uint16_t)place.Register });
+									else if (place.Stack) {
+										sameStack &= !stackPlaces++ || place.Offset == stack;
+										stack = place.Offset;
+									}
+									});
+								if (stackPlaces && sameStack) {
+									dv.OnStack = true;
+									dv.CfaOffset = stack;
 								}
 							}
 						}
-						auto& function = m_Info.Functions[(size_t)f];
 						if (abbrev.Tag == DW_TAG_formal_parameter) {
 							function.Parameters.push_back(std::move(dv));
 							pending.Parameters.push_back(var.Type);
@@ -977,7 +1134,7 @@ namespace {
 
 		ElfFile const& m_Elf;
 		DwarfInfo& m_Info;
-		std::vector<std::byte> m_DebugInfo, m_Abbrev, m_Str, m_LineStr, m_StrOffsets, m_Addr;
+		std::vector<std::byte> m_DebugInfo, m_Abbrev, m_Str, m_LineStr, m_StrOffsets, m_Addr, m_Loc, m_Loclists;
 		std::map<uint64_t, AbbreviationTable> m_Tables;
 		std::unordered_map<uint64_t, std::pair<std::string, std::string>> m_Names;
 		std::unordered_map<uint64_t, PendingFunction> m_References;

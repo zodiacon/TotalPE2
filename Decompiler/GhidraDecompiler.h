@@ -89,6 +89,9 @@ public:
 		// its values are small (0 to 255), though it has 4 bytes: a store of its low byte is a store of it ("x = 1;", not
 		// "x = CONCAT31(x._1_3_,1);")
 		bool Small{ false };
+		// its ranges start where it is bound (at a statement: DWARF's), not after the instruction that puts it in the register:
+		// that is looked for before (a few instructions back; a call, of the register it returns in)
+		bool Approximate{ false };
 	};
 	// The local variables of the function at an address, given the addresses of its instructions (where the places of those
 	// in registers are asked about); false if they are not known

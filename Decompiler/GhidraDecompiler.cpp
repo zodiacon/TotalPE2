@@ -745,6 +745,13 @@ void GhidraDecompiler::Impl::ApplyLocals(Funcdata* fd) {
 					return op;
 		return nullptr;
 	};
+	// a register a call returns a value in; one a call may change
+	auto returns = [&](VarnodeData const& reg) {
+		return Arch->defaultfp && Arch->defaultfp->possibleOutputParam(Address(reg.space, reg.offset), (int4)reg.size);
+	};
+	auto changed = [&](VarnodeData const& reg) {
+		return !Arch->defaultfp || Arch->defaultfp->hasEffect(Address(reg.space, reg.offset), (int4)reg.size) != EffectRecord::unaffected;
+	};
 	auto& known = RegisterLocals[address];
 	for (auto const& local : locals) {
 		if (local.Name.empty() || local.Register.empty() || local.Ranges.empty())
@@ -755,8 +762,23 @@ void GhidraDecompiler::Impl::ApplyLocals(Funcdata* fd) {
 			if (type->getSize() <= 0 || (uint4)type->getSize() > reg.size)
 				continue;
 			RegisterLocal result{ local.Name, type };
-			auto add = [&](std::vector<uint64_t>::const_iterator at) {
+			auto add = [&](std::vector<uint64_t>::const_iterator at, bool before) {
 				auto op = setter(*at, reg);
+				// (approximate ranges: the instruction that sets it before, a call that returns it)
+				for (int back = 0; !op && before && local.Approximate && back < 8; back++) {
+					auto const& those = ops[*at];
+					if (std::any_of(those.begin(), those.end(), [](PcodeOp* other) { return other->isCall(); })) {
+						// (what it returns is in the register; or the call changes it: not of the variable)
+						if (returns(reg))
+							result.Results[*at].push_back(reg);
+						if (returns(reg) || changed(reg))
+							return;
+					}
+					if (starts.count(*at) || at == instructions.begin())
+						return;
+					--at;
+					op = setter(*at, reg);
+				}
 				if (!op)
 					return;
 				result.Makes.insert(*at);
@@ -783,10 +805,10 @@ void GhidraDecompiler::Impl::ApplyLocals(Funcdata* fd) {
 				auto first = std::lower_bound(instructions.begin(), instructions.end(), begin);
 				auto last = std::lower_bound(instructions.begin(), instructions.end(), end);
 				if (first != instructions.begin())
-					add(first - 1);
+					add(first - 1, true);
 				if (first != last)
 					for (auto it = first; it != last - 1; ++it)
-						add(it);
+						add(it, false);
 			}
 			if (result.Makes.empty())
 				continue;

@@ -236,7 +236,13 @@ namespace {
 		std::map<std::string, uint32_t> Labels;
 		std::vector<std::pair<size_t, std::string>> Refs;
 
-		Entries() { Body.U16(4).U32(0).U8(8); }		// version 4, abbreviations at 0, addresses of 8 bytes
+		// version 4: abbreviations at 0, addresses of 8 bytes (version 5: a compile unit)
+		explicit Entries(uint16_t version = 4) {
+			if (version >= 5)
+				Body.U16(version).U8(1).U8(8).U32(0);
+			else
+				Body.U16(version).U32(0).U8(8);
+		}
 		Entries& Entry(uint8_t abbrev, char const* label = nullptr) {
 			if (label)
 				Labels[label] = (uint32_t)(4 + Body.Bytes.size());	// from the start of the unit
@@ -256,6 +262,7 @@ namespace {
 			return *this;
 		}
 		Entries& Addr(uint64_t a) { Uleb(Body, 9); Body.U8(0x03); U64(Body, a); return *this; }
+		Entries& Expr(std::initializer_list<uint8_t> bytes) { Uleb(Body, bytes.size()); for (auto b : bytes) Body.U8(b); return *this; }
 		Entries& End() { Body.U8(0); return *this; }
 		Bytes Done() {
 			for (auto const& [at, label] : Refs) {
@@ -309,6 +316,7 @@ TEST_CASE("The types and variables of DWARF", "[elf][dwarf]") {
 	Abbrev(a, 17, 0x18, false, {});
 	Abbrev(a, 18, 0x13, false, { { Name, String }, { Declaration, FlagPresent } });
 	Abbrev(a, 19, 0x39, true, { { Name, String } });
+	Abbrev(a, 20, 0x34, false, { { Name, String }, { Type, Ref4 }, { Location, 0x17 /* sec_offset */ } });
 	a.U8(0);
 
 	Entries e;
@@ -345,11 +353,21 @@ TEST_CASE("The types and variables of DWARF", "[elf][dwarf]") {
 	e.Entry(16);
 	e.Entry(15).Name("i").Ref("int").Fbreg(-20);
 	e.End();
+	e.Entry(20).Name("count").Ref("int");								// in places that change: .debug_loc
+	e.Body.U32(0);
+	e.Entry(15).Name("reg").Ref("int").Expr({ 0x53 });				// in RBX
 	e.Entry(15).Name("counter").Ref("int").Addr(0x404000);	// a static variable of the function
 	e.End();
 	e.Entry(15).Name("g").Ref("const char*").Addr(0x405000);
 	e.End();
-	auto data = BuildElf({ { ".debug_abbrev", a.Bytes }, { ".debug_info", e.Done() } });
+	// the places of count: RAX, the stack, RBX (relative to a base address)
+	ByteWriter loc;
+	U64(loc, ~0ULL); U64(loc, 0x401000);
+	U64(loc, 0x4); U64(loc, 0x10); loc.U16(1); loc.U8(0x50);
+	U64(loc, 0x10); U64(loc, 0x20); loc.U16(2); loc.U8(0x91); Sleb(loc, -28);
+	U64(loc, 0x20); U64(loc, 0x30); loc.U16(1); loc.U8(0x53);
+	U64(loc, 0); U64(loc, 0);
+	auto data = BuildElf({ { ".debug_abbrev", a.Bytes }, { ".debug_info", e.Done() }, { ".debug_loc", loc.Bytes } });
 
 	ElfFile elf;
 	REQUIRE(elf.Parse(AsBytes(data)));
@@ -390,19 +408,89 @@ TEST_CASE("The types and variables of DWARF", "[elf][dwarf]") {
 	CHECK(move->Parameters[0].Name == "p");
 	CHECK(move->Parameters[0].OnStack);
 	CHECK(move->Parameters[0].CfaOffset == -24);
-	REQUIRE(move->Locals.size() == 2);
+	REQUIRE(move->Locals.size() == 4);
 	CHECK(move->Locals[0].Name == "matrix");
 	CHECK(TypeText(info, move->Locals[0].Type) == "int[3][2]");		// (an array of 2 of int[3])
 	CHECK(info.TypeOf(move->Locals[0].Type)->Count == 2);
 	CHECK(move->Locals[0].CfaOffset == -48);
 	CHECK(move->Locals[1].Name == "i");				// (of a block)
 	CHECK(move->Locals[1].CfaOffset == -20);
+	auto const& count = move->Locals[2];
+	CHECK(count.Name == "count");
+	CHECK(count.OnStack);
+	CHECK(count.CfaOffset == -28);
+	REQUIRE(count.InRegisters.size() == 2);
+	CHECK((count.InRegisters[0].Begin == 0x401004 && count.InRegisters[0].End == 0x401010 && count.InRegisters[0].Register == 0));
+	CHECK((count.InRegisters[1].Begin == 0x401020 && count.InRegisters[1].End == 0x401030 && count.InRegisters[1].Register == 3));
+	// in a register throughout the function
+	auto const& reg = move->Locals[3];
+	CHECK(!reg.OnStack);
+	REQUIRE(reg.InRegisters.size() == 1);
+	CHECK((reg.InRegisters[0].Begin == 0x401000 && reg.InRegisters[0].End == 0x401040 && reg.InRegisters[0].Register == 3));
 
 	REQUIRE(info.Globals.size() == 2);
 	CHECK(info.Globals[0].Name == "counter");
 	CHECK(info.Globals[0].Address == 0x404000);
 	CHECK(info.Globals[1].Name == "g");
 	CHECK(TypeText(info, info.Globals[1].Type) == "char *");
+}
+
+// DWARF 5's location lists (.debug_loclists), by an index (DW_FORM_loclistx) in the offsets after the table's header; the
+// view pairs of GCC before entries
+TEST_CASE("DWARF 5: location lists", "[elf][dwarf]") {
+	ByteWriter a;
+	// the unit: low_pc (the base of the lists' offset pairs), loclists_base
+	Abbrev(a, 1, 0x11, true, { { 0x11, 0x01 }, { 0x8C, 0x17 } });
+	// a function: name, low_pc, high_pc, frame_base
+	Abbrev(a, 2, 0x2E, true, { { 0x03, 0x08 }, { 0x11, 0x01 }, { 0x12, 0x06 }, { 0x40, 0x18 } });
+	Abbrev(a, 3, 0x24, false, { { 0x03, 0x08 }, { 0x0B, 0x0B }, { 0x3E, 0x0B } });
+	// a parameter: name, type, location (loclistx)
+	Abbrev(a, 4, 0x05, false, { { 0x03, 0x08 }, { 0x49, 0x13 }, { 0x02, 0x22 } });
+	a.U8(0);
+
+	Entries e(5);
+	e.Entry(1);
+	U64(e.Body, 0x401000);
+	e.Body.U32(12);									// the offsets, after the header of .debug_loclists
+	e.Entry(3, "int").Name("int").U8(4).U8(5);
+	e.Entry(2).Name("run");
+	U64(e.Body, 0x401000);
+	e.Body.U32(0x40);
+	e.Expr({ 0x9C });
+	e.Entry(4).Name("n").Ref("int");
+	Uleb(e.Body, 0);								// the first list
+	e.End();
+	e.End();
+
+	ByteWriter lists;
+	ByteWriter body;
+	body.U16(5).U8(8).U8(0).U32(1);					// version, address size, segment selector size, 1 offset
+	body.U32(4);									// the list: 4 bytes after the offsets
+	body.U8(9); Uleb(body, 0); Uleb(body, 1);		// DW_LLE_GNU_view_pair
+	body.U8(4); Uleb(body, 0x4); Uleb(body, 0x10); Uleb(body, 1); body.U8(0x55);	// DW_LLE_offset_pair: RDI
+	body.U8(6); U64(body, 0x402000);				// DW_LLE_base_address
+	body.U8(4); Uleb(body, 0); Uleb(body, 8); Uleb(body, 1); body.U8(0x53);		// RBX
+	body.U8(8); U64(body, 0x401030); Uleb(body, 4); Uleb(body, 1); body.U8(0x56);	// DW_LLE_start_length: RBP
+	body.U8(4); Uleb(body, 0); Uleb(body, 4); Uleb(body, 3); body.U8(0x9F); body.U8(0x30); body.U8(0x9F);	// a value: not a place
+	body.U8(0);										// DW_LLE_end_of_list
+	lists.U32((uint32_t)body.Bytes.size());
+	lists.Bytes.insert(lists.Bytes.end(), body.Bytes.begin(), body.Bytes.end());
+
+	auto data = BuildElf({ { ".debug_abbrev", a.Bytes }, { ".debug_info", e.Done() }, { ".debug_loclists", lists.Bytes } });
+	ElfFile elf;
+	REQUIRE(elf.Parse(AsBytes(data)));
+	auto info = ReadDwarf(elf);
+	CHECK(info.Problems.empty());
+	auto run = info.FunctionAt(0x401000);
+	REQUIRE(run);
+	REQUIRE(run->Parameters.size() == 1);
+	auto const& n = run->Parameters[0];
+	CHECK(n.Name == "n");
+	CHECK(!n.OnStack);
+	REQUIRE(n.InRegisters.size() == 3);
+	CHECK((n.InRegisters[0].Begin == 0x401004 && n.InRegisters[0].End == 0x401010 && n.InRegisters[0].Register == 5));
+	CHECK((n.InRegisters[1].Begin == 0x402000 && n.InRegisters[1].End == 0x402008 && n.InRegisters[1].Register == 3));
+	CHECK((n.InRegisters[2].Begin == 0x401030 && n.InRegisters[2].End == 0x401034 && n.InRegisters[2].Register == 6));
 }
 
 TEST_CASE("DWARF 5: string and address indices", "[elf][dwarf]") {
@@ -579,9 +667,13 @@ TEST_CASE("Dump the debug information of an ELF file", "[.dwarfdump]") {
 		printf("fn %llX-%llX %s | %s | line %u | %s\n", f.LowPc, f.HighPc, f.Name.c_str(), f.LinkageName.c_str(), f.Line,
 			TypeText(info.Dwarf, f.Type).c_str());
 		for (auto const* list : { &f.Parameters, &f.Locals })
-			for (auto const& v : *list)
-				printf("   %s %s %s%s @ %s\n", list == &f.Parameters ? "param" : "local", TypeText(info.Dwarf, v.Type).c_str(), v.Name.c_str(),
-					v.Artificial ? " (artificial)" : "", v.OnStack ? std::format("CFA{:+}", v.CfaOffset).c_str() : "?");
+			for (auto const& v : *list) {
+				std::string registers;
+				for (auto const& r : v.InRegisters)
+					registers += std::format(" r{} {:X}-{:X}", r.Register, r.Begin, r.End);
+				printf("   %s %s %s%s @ %s%s\n", list == &f.Parameters ? "param" : "local", TypeText(info.Dwarf, v.Type).c_str(), v.Name.c_str(),
+					v.Artificial ? " (artificial)" : "", v.OnStack ? std::format("CFA{:+}", v.CfaOffset).c_str() : "?", registers.c_str());
+			}
 	}
 	for (size_t i = 0; i < info.Dwarf.Types.size(); i++)
 		if (auto const& t = info.Dwarf.Types[i]; (t.Kind == DwarfTypeKind::Struct || t.Kind == DwarfTypeKind::Enum) && !t.Name.empty() && !t.Declaration) {

@@ -3647,8 +3647,52 @@ bool CMainFrame::DwarfPrototype(uint64_t va, uint32_t& type, std::vector<std::st
 	return true;
 }
 
+namespace {
+	// The decompiler's name of a register by its DWARF number, the part of it a value of a size is in (x64's "EDI" of an int
+	// in RDI, ARM64's "w19" of x19); empty if it has none
+	std::string DwarfRegisterName(uint16_t machine, uint16_t reg, uint32_t size, bool floating) {
+		if (machine == 62) {		// x64: RAX, RDX, RCX, RBX, RSI, RDI, RBP, RSP, R8-R15, (16: the return address), XMM0-XMM15
+			static char const* const names[4][8] = {
+				{ "RAX", "RDX", "RCX", "RBX", "RSI", "RDI", "RBP", "RSP" },
+				{ "EAX", "EDX", "ECX", "EBX", "ESI", "EDI", "EBP", "ESP" },
+				{ "AX", "DX", "CX", "BX", "SI", "DI", "BP", "SP" },
+				{ "AL", "DL", "CL", "BL", "SIL", "DIL", "BPL", "SPL" } };
+			int part = size >= 8 ? 0 : size == 4 ? 1 : size == 2 ? 2 : size == 1 ? 3 : -1;
+			if (reg >= 17 && reg <= 32 && floating)
+				return "XMM" + std::to_string(reg - 17);
+			if (part < 0 || size > 8 || floating)
+				return {};
+			if (reg < 8)
+				return names[part][reg];
+			if (reg < 16)
+				return "R" + std::to_string(reg) + std::string("\0DWB" + part, part ? 1 : 0);
+			return {};
+		}
+		if (machine == 3) {			// x86: EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI, (8: EIP, 9: EFLAGS, 11-18: ST0-ST7), XMM0-XMM7
+			static char const* const names[3][8] = {
+				{ "EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI" },
+				{ "AX", "CX", "DX", "BX", "SP", "BP", "SI", "DI" },
+				{ "AL", "CL", "DL", "BL", nullptr, nullptr, nullptr, nullptr } };
+			if (reg >= 21 && reg <= 28 && floating)
+				return "XMM" + std::to_string(reg - 21);
+			int part = size == 4 ? 0 : size == 2 ? 1 : size == 1 ? 2 : -1;
+			if (part < 0 || floating || reg >= 8 || !names[part][reg])
+				return {};
+			return names[part][reg];
+		}
+		if (machine == 183) {		// ARM64: x0-x30 (31: sp), v0-v31 from 64
+			if (reg <= 30 && !floating && size && size <= 8)
+				return (size == 8 ? "x" : "w") + std::to_string(reg);
+			if (reg >= 64 && reg <= 95 && floating && (size == 4 || size == 8))
+				return (size == 8 ? "d" : "s") + std::to_string(reg - 64);
+		}
+		return {};
+	}
+}
+
 // The parameters (where the code keeps them: unoptimized code stores those in registers on its stack) and the local
-// variables of a function on the stack, by their offsets from the CFA: on x86 and x64 the CFA is above the return address
+// variables of a function on the stack, by their offsets from the CFA: on x86 and x64 the CFA is above the return address;
+// and those optimized code keeps in registers (in which at which instructions)
 bool CMainFrame::DwarfLocals(uint64_t va, std::vector<GhidraDecompiler::Local>& locals) const {
 	auto f = m_ElfDebug.Dwarf.FunctionAt(va);
 	if (!f)
@@ -3670,6 +3714,31 @@ bool CMainFrame::DwarfLocals(uint64_t va, std::vector<GhidraDecompiler::Local>& 
 				name = std::format("{}_{}", v.Name, n);
 			}
 			locals.push_back({ name, v.Type, offset });
+		}
+	// in registers: the size of its type says which part of a register it is in (a struct is not kept in one)
+	auto const& dwarf = m_ElfDebug.Dwarf;
+	auto addressSize = m_Elf.Is64() ? 8u : 4u;
+	for (auto const* list : { &f->Parameters, &f->Locals })
+		for (auto const& v : *list) {
+			if (v.InRegisters.empty() || v.Name.empty())
+				continue;
+			auto t = dwarf.TypeOf(v.Type);
+			for (int hop = 0; hop < 8 && t && t->Kind == DwarfTypeKind::Typedef; hop++)
+				t = dwarf.TypeOf(t->Target);
+			if (!t || t->Kind == DwarfTypeKind::Struct || t->Kind == DwarfTypeKind::Union || t->Kind == DwarfTypeKind::Array ||
+				t->Kind == DwarfTypeKind::Function || t->Kind == DwarfTypeKind::Void)
+				continue;
+			auto size = t->Kind == DwarfTypeKind::Pointer && !t->Size ? addressSize : t->Size;
+			std::map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> places;
+			for (auto const& r : v.InRegisters)
+				if (auto reg = DwarfRegisterName(m_Elf.Machine(), r.Register, size, t->Kind == DwarfTypeKind::Float); !reg.empty())
+					places[reg].emplace_back(r.Begin, r.End);
+			for (auto& [reg, ranges] : places) {
+				GhidraDecompiler::Local local{ v.Name, v.Type, 0, reg };
+				local.Ranges = std::move(ranges);
+				local.Approximate = true;
+				locals.push_back(std::move(local));
+			}
 		}
 	return !locals.empty();
 }
