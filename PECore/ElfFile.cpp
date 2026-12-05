@@ -566,6 +566,101 @@ bool ElfFile::ReadMemory(uint64_t address, uint8_t* buffer, size_t size, bool pa
 	return true;
 }
 
+int ElfFile::SymbolTypeAt(uint32_t table, uint32_t index) const {
+	if (table >= m_Sections.size())
+		return -1;
+	auto const& t = m_Sections[table];
+	uint64_t entrySize = m_Is64 ? 24 : 16;
+	auto at = t.Offset + (uint64_t)index * entrySize;
+	if ((uint64_t)index * entrySize >= t.Size || !Fits(at, entrySize))
+		return -1;
+	return std::to_integer<int>(m_Data[(size_t)(at + (m_Is64 ? 4 : 12))]) & 0xF;	// st_info's low half
+}
+
+std::vector<ElfImport> ElfFile::Imports() const {
+	uint32_t globDat, jumpSlot;
+	switch (m_Machine) {
+		case 62: case 3: globDat = 6; jumpSlot = 7; break;		// x64 (R_X86_64_*), x86 (R_386_*)
+		case 183: globDat = 1025; jumpSlot = 1026; break;		// ARM64 (R_AARCH64_*)
+		default: return {};
+	}
+	constexpr int SttObject = 1, SttTls = 6;
+	std::vector<ElfImport> imports;
+	for (auto const& r : m_Relocations) {
+		if (r.Relr || r.SymbolName.empty() || (r.Type != jumpSlot && r.Type != globDat))
+			continue;
+		if (r.Type == globDat) {
+			auto type = r.Section < m_Sections.size() ? SymbolTypeAt(m_Sections[r.Section].Link, r.SymbolIndex) : -1;
+			if (type < 0 || type == SttObject || type == SttTls)
+				continue;	// data (or not known): not called
+		}
+		imports.push_back({ r.Offset, r.SymbolName });
+	}
+	return imports;
+}
+
+std::vector<ElfPltStub> ElfFile::PltStubs() const {
+	std::vector<ElfPltStub> stubs;
+	if (m_Type == 1 || m_BigEndian || (m_Machine != 62 && m_Machine != 3 && m_Machine != 183))
+		return stubs;
+	// x86's position independent stubs are relative to ebx: the GOT's address (_GLOBAL_OFFSET_TABLE_, where .got.plt starts)
+	uint64_t got = 0;
+	for (auto const& s : m_Sections)
+		if (s.Name == ".got.plt")
+			got = s.Address;
+	if (!got)
+		for (auto const& e : m_Dynamic)
+			if (e.Tag == 3)		// DT_PLTGOT
+				got = e.Value;
+
+	constexpr uint64_t ShfExecInstr = 4;
+	for (size_t i = 0; i < m_Sections.size(); i++) {
+		auto const& s = m_Sections[i];
+		if (!(s.Flags & ShfExecInstr) || !s.Name.starts_with(".plt"))
+			continue;
+		auto data = SectionData(i);
+		auto byte = [&](size_t at) { return at < data.size() ? (uint8_t)data[at] : (uint8_t)0; };
+		auto u32 = [&](size_t at) { return at + 4 <= data.size() ? U32(s.Offset + at) : 0u; };
+		if (m_Machine == 183) {
+			// ARM64: adrp x16, page; ldr x17, [x16, #offset] (and a bti c before them)
+			for (size_t at = 0; at + 8 <= data.size(); at += 4) {
+				auto adrp = u32(at), ldr = u32(at + 4);
+				if ((adrp & 0x9F00001F) != 0x90000010 || (ldr & 0xFFC003FF) != 0xF9400211)
+					continue;
+				int64_t pages = ((int64_t)((adrp >> 5) & 0x7FFFF) << 2) | ((adrp >> 29) & 3);
+				if (pages & (1ll << 20))
+					pages -= 1ll << 21;		// (21 bits, signed)
+				auto pc = s.Address + at;
+				uint64_t slot = (pc & ~0xFFFull) + (uint64_t)(pages << 12) + ((ldr >> 10) & 0xFFF) * 8;
+				auto start = at >= 4 && u32(at - 4) == 0xD503245F ? at - 4 : at;	// bti c
+				stubs.push_back({ s.Address + start, at + 16 - start, slot });
+				at += 12;
+			}
+			continue;
+		}
+		// x64 and x86: entries of 8 or 16 bytes (.plt.got's are 8); jmp [...] at the start, after endbr64/endbr32 and bnd
+		for (size_t at = 0; at + 6 <= data.size(); at += 8) {
+			size_t p = at;
+			if (byte(p) == 0xF3 && byte(p + 1) == 0x0F && byte(p + 2) == 0x1E && (byte(p + 3) == 0xFA || byte(p + 3) == 0xFB))
+				p += 4;
+			if (byte(p) == 0xF2)
+				p++;
+			if (byte(p) != 0xFF || p + 6 > data.size())
+				continue;
+			auto operand = (int32_t)u32(p + 2);
+			uint64_t slot = 0;
+			if (byte(p + 1) == 0x25)
+				slot = m_Machine == 62 ? s.Address + p + 6 + (int64_t)operand : (uint32_t)operand;	// [rip+offset], or [address]
+			else if (byte(p + 1) == 0xA3 && m_Machine == 3 && got)
+				slot = (uint32_t)(got + (int64_t)operand);		// [ebx+offset]
+			else
+				continue;
+			stubs.push_back({ s.Address + at, p + 6 - at, slot });
+		}
+	}
+	return stubs;
+}
+
 int ElfFile::SectionOfAddress(uint64_t address) const {
 	for (int i = 0; i < (int)m_Sections.size(); i++) {
 		auto const& s = m_Sections[i];

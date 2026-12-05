@@ -508,6 +508,73 @@ TEST_CASE("Functions of ELF files", "[decompiler]") {
 	}
 }
 
+// A call of a function of a shared library: through its PLT stub, which jumps through its slot in the GOT (that the loader fills
+// in: the import)
+TEST_CASE("A call through a PLT stub", "[decompiler]") {
+	constexpr uint64_t Caller = 0x401000, Plt = 0x401100, Got = 0x403018;
+	// The decompiler does not follow the stub to the import: TotalPE names the stub for it ("puts@plt" in the disassembly).
+	// Then there are two functions of the name: the stub, and the import (the slot's).
+	auto Name = [](Fixture& f, uint64_t stub) {
+		f.Decompiler.SetNameSource([=](uint64_t address) { return address == stub ? std::string("puts") : std::string(); });
+	};
+	SECTION("x64, .plt: jmp [rip+slot]; push n; jmp .plt0") {
+		Fixture f("x86:LE:64:default:gcc");
+		f.Image.At(Caller)
+			.Bytes({ 0x48, 0x83, 0xEC, 0x08 })			// sub rsp, 8
+			.Bytes({ 0xBF, 0x01, 0x00, 0x00, 0x00 })	// mov edi, 1
+			.Call(Plt)
+			.Bytes({ 0x48, 0x83, 0xC4, 0x08, 0xC3 });	// add rsp, 8; ret
+		auto& stub = f.Image.At(Plt).JumpThrough(Got).Bytes({ 0x68, 0x00, 0x00, 0x00, 0x00 });	// push 0
+		stub.Bytes({ 0xE9 }).Rel32(Plt - 0x10);		// jmp .plt0
+		f.Image.At(Got).U64(Plt + 6);		// (before the loader: the push)
+		Name(f, Plt);
+		f.Open();
+		f.Decompiler.AddImport(Got, "puts", "libc.so.6");
+		auto code = f.Decompile(Caller, "main");
+		CHECK_THAT(code, ContainsSubstring("puts(1)"));
+	}
+	SECTION("x64, .plt.sec: endbr64; bnd jmp [rip+slot]") {
+		Fixture f("x86:LE:64:default:gcc");
+		f.Image.At(Caller)
+			.Bytes({ 0x48, 0x83, 0xEC, 0x08 })
+			.Bytes({ 0xBF, 0x01, 0x00, 0x00, 0x00 })
+			.Call(Plt)
+			.Bytes({ 0x48, 0x83, 0xC4, 0x08, 0xC3 });
+		f.Image.At(Plt).Bytes({ 0xF3, 0x0F, 0x1E, 0xFA, 0xF2, 0xFF, 0x25 }).Rel32(Got).Bytes({ 0x0F, 0x1F, 0x44, 0x00, 0x00 });
+		f.Image.At(Got).U64(0x401030);
+		Name(f, Plt);
+		f.Open();
+		f.Decompiler.AddImport(Got, "puts", "libc.so.6");
+		auto code = f.Decompile(Caller, "main");
+		CHECK_THAT(code, ContainsSubstring("puts(1)"));
+	}
+	SECTION("ARM64: adrp x16; ldr x17, [x16, #off]; add x16, x16, #off; br x17") {
+		Fixture f("AARCH64:LE:64:v8A:default");
+		auto page = [](uint64_t from, uint64_t to) {		// adrp x16, to
+			auto delta = (int64_t)((to & ~0xFFFull) - (from & ~0xFFFull)) >> 12;
+			return 0x90000010u | (uint32_t(delta & 3) << 29) | (uint32_t((delta >> 2) & 0x7FFFF) << 5);
+		};
+		uint32_t off = Got & 0xFFF;
+		f.Image.At(Caller)
+			.U32(0xA9BF7BFD)								// stp x29, x30, [sp, #-16]!
+			.U32(0x52800020)								// mov w0, #1
+			.U32(0x94000000 | (uint32_t((Plt - (Caller + 8)) / 4) & 0x3FFFFFF))	// bl Plt
+			.U32(0xA8C17BFD)								// ldp x29, x30, [sp], #16
+			.U32(0xD65F03C0);								// ret
+		f.Image.At(Plt)
+			.U32(page(Plt, Got))
+			.U32(0xF9400000 | ((off / 8) << 10) | (16 << 5) | 17)	// ldr x17, [x16, #off]
+			.U32(0x91000000 | (off << 10) | (16 << 5) | 16)			// add x16, x16, #off
+			.U32(0xD61F0220);										// br x17
+		f.Image.At(Got).U64(0);
+		Name(f, Plt);
+		f.Open();
+		f.Decompiler.AddImport(Got, "puts", "libc.so.6");
+		auto code = f.Decompile(Caller, "main");
+		CHECK_THAT(code, ContainsSubstring("puts(1)"));
+	}
+}
+
 TEST_CASE("What the decompiler cannot do", "[decompiler]") {
 	SECTION("a language that is not there") {
 		Initialize();

@@ -69,9 +69,10 @@ namespace {
 
 		StringTable dynstr;
 		auto libc = dynstr.Add("libc.so.6"), libfoo = dynstr.Add("libfoo.so"), mainName = dynstr.Add("main"), puts = dynstr.Add("puts");
+		auto stdoutName = dynstr.Add("stdout"), freeName = dynstr.Add("free");
 		auto dynstrAt = b.Add(dynstr.Data, 8);
 
-		Bytes dynsym(3 * 24, 0);
+		Bytes dynsym(5 * 24, 0);
 		auto symbol = [&](int i, uint32_t name, uint8_t info, uint16_t shndx, uint64_t value, uint64_t size) {
 			memcpy(&dynsym[i * 24], &name, 4);
 			dynsym[i * 24 + 4] = info;
@@ -81,6 +82,8 @@ namespace {
 		};
 		symbol(1, mainName, 0x12, 2, Base + text, 5);	// GLOBAL FUNC in .text (section 2)
 		symbol(2, puts, 0x12, 0, 0, 0);					// GLOBAL FUNC, undefined
+		symbol(3, stdoutName, 0x11, 0, 0, 0);			// GLOBAL OBJECT, undefined
+		symbol(4, freeName, 0x12, 0, 0, 0);				// GLOBAL FUNC, undefined
 		auto dynsymAt = b.Add(dynsym, 8);
 
 		Bytes dynamic;
@@ -96,10 +99,17 @@ namespace {
 		entry(0, 0);
 		auto dynamicAt = b.Add(dynamic, 8);
 
-		Bytes rela(24);
-		uint64_t relaOffset = Base + 0x1000, relaInfo = (2ull << 32) | 7;	// JUMP_SLOT for puts
-		memcpy(rela.data(), &relaOffset, 8);
-		memcpy(rela.data() + 8, &relaInfo, 8);
+		// the slots of the GOT: JUMP_SLOT for puts, GLOB_DAT for stdout (data) and free (a function: -fno-plt)
+		Bytes rela;
+		auto relocation = [&](uint64_t offset, uint64_t info) {
+			Bytes r(24);
+			memcpy(r.data(), &offset, 8);
+			memcpy(r.data() + 8, &info, 8);
+			rela.insert(rela.end(), r.begin(), r.end());
+		};
+		relocation(Base + 0x1000, (2ull << 32) | 7);
+		relocation(Base + 0x1008, (3ull << 32) | 6);
+		relocation(Base + 0x1010, (4ull << 32) | 6);
 		auto relaAt = b.Add(rela, 8);
 
 		Bytes relr(16);
@@ -110,6 +120,17 @@ namespace {
 
 		Bytes note{ 4, 0, 0, 0, 8, 0, 0, 0, 3, 0, 0, 0, 'G', 'N', 'U', 0, 1, 2, 3, 4, 5, 6, 7, 8 };
 		auto noteAt = b.Add(note, 4);
+
+		// .plt.sec: endbr64; bnd jmp [rip+puts's slot]; then (as .plt.got has it) jmp [rip+free's slot]; xchg ax, ax
+		auto pltAt = b.Add(Bytes(32, 0x90), 16);
+		auto jumpThrough = [&](size_t at, uint64_t slot) {
+			b.Data[at] = 0xFF;
+			b.Data[at + 1] = 0x25;
+			b.Put<int32_t>(at + 2, (int32_t)(slot - (Base + at + 6)));
+		};
+		b.Data[pltAt] = 0xF3; b.Data[pltAt + 1] = 0x0F; b.Data[pltAt + 2] = 0x1E; b.Data[pltAt + 3] = 0xFA; b.Data[pltAt + 4] = 0xF2;
+		jumpThrough(pltAt + 5, Base + 0x1000);
+		jumpThrough(pltAt + 16, Base + 0x1010);
 
 		StringTable shstr;
 		std::vector<Section> sections{
@@ -123,6 +144,7 @@ namespace {
 			{ shstr.Add(".relr.dyn"), 19, 2, Base + relrAt, relrAt, relr.size(), 0, 0, 8, 8 },
 			{ shstr.Add(".note.gnu.build-id"), 7, 2, Base + noteAt, noteAt, note.size(), 0, 0, 4, 0 },
 			{ shstr.Add(".bss"), 8, 3, Base + 0x3000, 0, 0x100, 0, 0, 16, 0 },
+			{ shstr.Add(".plt.sec"), 1, 6, Base + pltAt, pltAt, 32, 0, 0, 16, 16 },
 			{ shstr.Add(".shstrtab"), 3, 0, 0, 0, 0, 0, 0, 1, 0 },
 		};
 		auto shstrAt = b.Add(shstr.Data);
@@ -205,7 +227,7 @@ TEST_CASE("A 64-bit ELF executable", "[elf]") {
 	}
 	SECTION("sections") {
 		auto const& s = elf.Sections();
-		REQUIRE(s.size() == 11);
+		REQUIRE(s.size() == 12);
 		CHECK(s[2].Name == ".text");
 		CHECK(ElfFile::SectionFlagsToString(s[2].Flags) == L"ALLOC EXEC");
 		CHECK(elf.SectionData(2).size() == 5);
@@ -215,7 +237,7 @@ TEST_CASE("A 64-bit ELF executable", "[elf]") {
 	}
 	SECTION("symbols") {
 		auto const& syms = elf.Symbols();
-		REQUIRE(syms.size() == 2);
+		REQUIRE(syms.size() == 4);
 		CHECK(syms[0].Name == "main");
 		CHECK(syms[0].Dynamic);
 		CHECK(syms[0].SectionIndex == 2);
@@ -231,16 +253,37 @@ TEST_CASE("A 64-bit ELF executable", "[elf]") {
 	}
 	SECTION("relocations") {
 		auto const& r = elf.Relocations();
-		REQUIRE(r.size() == 4);
+		REQUIRE(r.size() == 6);
 		CHECK(r[0].Offset == Base + 0x1000);
 		CHECK(r[0].SymbolName == "puts");
 		CHECK(ElfFile::RelocationTypeName(elf.Machine(), r[0].Type) == L"R_X86_64_JUMP_SLOT");
 		CHECK(r[0].HasAddend);
+		CHECK(r[1].SymbolName == "stdout");
+		CHECK(ElfFile::RelocationTypeName(elf.Machine(), r[1].Type) == L"R_X86_64_GLOB_DAT");
 		// the packed ones: the address, then the words that the bitmap has
-		CHECK(r[1].Relr);
-		CHECK(r[1].Offset == Base + 0x2000);
-		CHECK(r[2].Offset == Base + 0x2008);
-		CHECK(r[3].Offset == Base + 0x2018);
+		CHECK(r[3].Relr);
+		CHECK(r[3].Offset == Base + 0x2000);
+		CHECK(r[4].Offset == Base + 0x2008);
+		CHECK(r[5].Offset == Base + 0x2018);
+	}
+	SECTION("imports: the functions' slots, not those of data") {
+		auto imports = elf.Imports();
+		REQUIRE(imports.size() == 2);
+		CHECK(imports[0].Name == "puts");
+		CHECK(imports[0].Slot == Base + 0x1000);
+		CHECK(imports[1].Name == "free");
+		CHECK(imports[1].Slot == Base + 0x1010);
+	}
+	SECTION("the stubs of the PLT, and the slots they jump through") {
+		auto const& plt = elf.Sections()[10];
+		REQUIRE(plt.Name == ".plt.sec");
+		auto stubs = elf.PltStubs();
+		REQUIRE(stubs.size() == 2);
+		CHECK(stubs[0].Address == plt.Address);		// (from its endbr64)
+		CHECK(stubs[0].Size == 11);
+		CHECK(stubs[0].Slot == Base + 0x1000);
+		CHECK(stubs[1].Address == plt.Address + 16);
+		CHECK(stubs[1].Slot == Base + 0x1010);
 	}
 	SECTION("notes") {
 		REQUIRE(elf.Notes().size() == 1);
@@ -313,6 +356,48 @@ TEST_CASE("A 32-bit big-endian relocatable object", "[elf]") {
 	// its sections have no addresses: it has no memory to read
 	uint8_t byte;
 	CHECK_FALSE(elf.ReadMemory(0, &byte, 1));
+}
+
+// The stubs of other machines: the image above with another machine, and their code in its .plt.sec
+TEST_CASE("The PLT stubs of ARM64 and x86", "[elf]") {
+	auto data = BuildElf64();
+	ElfFile x64;
+	REQUIRE(x64.Parse(AsBytes(data)));
+	auto const plt = x64.Sections()[10];
+	REQUIRE(plt.Name == ".plt.sec");
+	auto put32 = [&](uint64_t offset, uint32_t value) { memcpy(data.data() + plt.Offset + offset, &value, 4); };
+	memset(data.data() + plt.Offset, 0, (size_t)plt.Size);
+
+	SECTION("ARM64: bti c; adrp x16, page; ldr x17, [x16, #offset]; add x16, x16, #offset; br x17") {
+		uint16_t machine = 183;
+		memcpy(data.data() + 18, &machine, 2);
+		uint64_t slot = Base + 0x1018, pc = plt.Address + 4;
+		int64_t pages = (int64_t)((slot & ~0xFFFull) - (pc & ~0xFFFull)) >> 12;
+		uint32_t offset = slot & 0xFFF;
+		put32(0, 0xD503245F);
+		put32(4, 0x90000010 | (uint32_t(pages & 3) << 29) | (uint32_t((pages >> 2) & 0x7FFFF) << 5));
+		put32(8, 0xF9400000 | ((offset / 8) << 10) | (16 << 5) | 17);
+		put32(12, 0x91000000 | (offset << 10) | (16 << 5) | 16);
+		put32(16, 0xD61F0220);
+		ElfFile elf;
+		REQUIRE(elf.Parse(AsBytes(data)));
+		auto stubs = elf.PltStubs();
+		REQUIRE(stubs.size() == 1);
+		CHECK(stubs[0].Address == plt.Address);		// (from its bti c)
+		CHECK(stubs[0].Slot == slot);
+	}
+	SECTION("x86: jmp [slot]") {
+		uint16_t machine = 3;
+		memcpy(data.data() + 18, &machine, 2);
+		put32(0, 0x25FF);	// jmp [0x40100C]
+		put32(2, 0x40100C);
+		ElfFile elf;
+		REQUIRE(elf.Parse(AsBytes(data)));
+		auto stubs = elf.PltStubs();
+		REQUIRE(stubs.size() == 1);
+		CHECK(stubs[0].Address == plt.Address);
+		CHECK(stubs[0].Slot == 0x40100C);
+	}
 }
 
 TEST_CASE("The memory of an ELF file, as it is loaded", "[elf]") {

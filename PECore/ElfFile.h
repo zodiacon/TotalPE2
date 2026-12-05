@@ -47,6 +47,18 @@ struct ElfRelocation {
 	bool Relr{ false };			// a packed relative relocation (SHT_RELR)
 };
 
+// A function of a shared library that the file calls: the slot of the GOT that the loader fills in with its address
+struct ElfImport {
+	uint64_t Slot{};
+	std::string Name;
+};
+
+// A stub of the PLT: the code that a call of an import goes to, which jumps through the import's slot in the GOT
+struct ElfPltStub {
+	uint64_t Address{}, Size{};
+	uint64_t Slot{};
+};
+
 struct ElfNote {
 	std::string Owner;			// "GNU", "Go", "stapsdt"...
 	uint32_t Type{};
@@ -112,6 +124,14 @@ public:
 	bool ReadMemory(uint64_t address, uint8_t* buffer, size_t size, bool padded = false) const;
 	// The section that holds a virtual address (allocated sections only); -1 if none
 	int SectionOfAddress(uint64_t address) const;
+	// The functions the file imports (x64, x86, ARM64): the slots of the JUMP_SLOT relocations, and of the GLOB_DAT ones of
+	// functions (a call through the GOT without the PLT: -fno-plt). Not those of data (stdout), which are not called.
+	std::vector<ElfImport> Imports() const;
+	// The stubs of the PLT (.plt, .plt.sec, .plt.got) and the slots of the GOT they jump through, as the code has them:
+	// x64 (jmp [rip+slot], after endbr64 and bnd), x86 (jmp [slot], or jmp [ebx+offset] in position independent code, from
+	// .got.plt), ARM64 (adrp x16; ldr x17, [x16, #offset]; after bti c). The first stub (PLT0, which calls the loader) is
+	// not one: its slot is no import's.
+	std::vector<ElfPltStub> PltStubs() const;
 
 	static std::wstring TypeName(uint16_t type);
 	static std::wstring MachineName(uint16_t machine);
@@ -136,6 +156,8 @@ private:
 	uint64_t Word(uint64_t offset) const { return m_Is64 ? U64(offset) : U32(offset); }
 	bool Fits(uint64_t offset, uint64_t size) const { return offset <= m_Data.size() && m_Data.size() - offset >= size; }
 	std::string StringAt(uint32_t stringSection, uint64_t offset) const;
+	// the type (STT_*) of a symbol of a table (a section), by its index; -1 if it is not there
+	int SymbolTypeAt(uint32_t table, uint32_t index) const;
 
 	void ReadProgramHeaders(uint16_t entrySize, uint32_t count);
 	void ReadSections(uint16_t entrySize, uint32_t count, uint32_t namesIndex);

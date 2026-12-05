@@ -1627,6 +1627,15 @@ bool CMainFrame::OpenElf(PCWSTR path) {
 			if (f.LowPc && (!f.LinkageName.empty() || !f.Name.empty()))
 				m_ElfNames.push_back({ f.LowPc, f.HighPc - f.LowPc, f.LinkageName.empty() ? name(f.Name) : name(f.LinkageName) });
 		}
+		// the stubs of the PLT, by the imports they jump to ("puts@plt", as objdump names them)
+		if (auto stubs = m_Elf.PltStubs(); !stubs.empty()) {
+			std::unordered_map<uint64_t, std::string> imports;
+			for (auto& imp : m_Elf.Imports())
+				imports.try_emplace(imp.Slot, std::move(imp.Name));
+			for (auto const& stub : stubs)
+				if (auto it = imports.find(stub.Slot); it != imports.end())
+					m_ElfNames.push_back({ stub.Address, stub.Size, name(it->second) + L"@plt" });
+		}
 		// the symbols come first at the same address
 		std::ranges::stable_sort(m_ElfNames, {}, &ElfName::Address);
 		// the same symbol is often in .symtab and .dynsym
@@ -3082,11 +3091,14 @@ uint64_t CMainFrame::StubTarget(uint64_t va) const {
 // The name of a function from its symbol (a public symbol's undecorated), or the name of an export. An incremental linking
 // stub ("@ILT+1234(name)") is the function it jumps to.
 std::string CMainFrame::DecompilerFunctionName(uint64_t va) const {
-	// an ELF file: of its symbols (.symtab, .dynsym) or the functions of its DWARF, demangled, without their signatures
+	// an ELF file: of its symbols (.symtab, .dynsym) or the functions of its DWARF, demangled, without their signatures; a
+	// stub of the PLT is the import it jumps to ("puts@plt": puts)
 	if (m_Elf) {
 		auto name = ResolveVa(va);
 		if (name.empty() || name.find(L"+0x") != std::wstring::npos)
 			return {};		// none, or a place inside a function
+		if (name.ends_with(L"@plt"))
+			name.resize(name.size() - 4);
 		return Narrow(FunctionName(name));
 	}
 	if (!m_PE)
@@ -3858,11 +3870,24 @@ std::shared_ptr<CMainFrame::DecompilerSession> CMainFrame::ElfDecompiler(std::ws
 			session->ReadOnly.emplace_back(s.Address, s.Size);
 	}
 	// without sections (they were stripped): the segments that are not written
+	constexpr uint32_t PtLoad = 1, PfWrite = 2;
 	if (session->Sections.empty()) {
-		constexpr uint32_t PtLoad = 1, PfWrite = 2;
 		for (auto const& ph : m_Elf.ProgramHeaders())
 			if (ph.Type == PtLoad && !(ph.Flags & PfWrite) && ph.MemorySize)
 				session->ReadOnly.emplace_back(ph.VirtualAddress, ph.MemorySize);
+	}
+	// The imports: a call through a slot of the GOT is a call of its function (the calls through the PLT's stubs are by the
+	// stubs' names: "puts@plt"). They are given addresses past the file's memory.
+	if (auto imports = m_Elf.Imports(); !imports.empty()) {
+		uint64_t end = 0;
+		for (auto const& ph : m_Elf.ProgramHeaders())
+			if (ph.Type == PtLoad)
+				end = std::max(end, ph.VirtualAddress + ph.MemorySize);
+		for (auto const& s : session->Sections)
+			end = std::max(end, s.Address + s.Size);
+		session->ExternalArea = ((end + 0xFFFF) & ~0xFFFFULL) + 0x10000;
+		for (auto& imp : imports)
+			session->Imports.push_back({ imp.Slot, std::move(imp.Name), "", "" });
 	}
 	return session;
 }
