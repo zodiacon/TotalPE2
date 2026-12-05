@@ -120,7 +120,7 @@ void CMainFrame::UpdateUI() {
 	auto const fi = m_PE ? m_PE.GetFileInfo() : nullptr;
 	UIEnable(ID_PE_DISASSEMBLEENTRYPOINT, fi != nullptr || (m_Elf && m_Elf.Entry()));
 	UIEnable(ID_PE_DISASSEMBLEFUNCTION, fi != nullptr || m_Elf);
-	UIEnable(ID_PE_DECOMPILEFUNCTION, fi != nullptr);
+	UIEnable(ID_PE_DECOMPILEFUNCTION, fi != nullptr || (m_Elf && m_Elf.Type() != 1 && ArchOfElfMachine(m_Elf.Machine())));
 	UIEnable(ID_PE_SIDEBYSIDE, fi != nullptr);
 	UIEnable(ID_VIEW_EXPORTS, fi && fi->HasExport);
 	UIEnable(ID_VIEW_IMPORTS, fi && fi->HasImport);
@@ -547,10 +547,15 @@ std::wstring CMainFrame::FunctionName(std::wstring const& name) {
 	while (!text.empty() && text.back() == L' ')
 		text.pop_back();
 
-	// what comes before the name: the last space outside template arguments, unless the name is an operator's
+	// what comes before the name: the last space outside template arguments (and "(anonymous namespace)"), unless the name is
+	// an operator's
 	depth = 0;
 	size_t start = 0, operatorAt = std::wstring::npos;
 	for (size_t i = 0; i < text.size(); i++) {
+		if (text.compare(i, anonymous.size(), anonymous) == 0) {
+			i += anonymous.size() - 1;
+			continue;
+		}
 		switch (text[i]) {
 			case L'<': case L'`': depth++; break;
 			case L'>': case L'\'': if (depth > 0) depth--; break;
@@ -1604,6 +1609,7 @@ bool CMainFrame::OpenElf(PCWSTR path) {
 	m_Elf = std::move(elf);
 	m_ElfCodeViews = 0;
 	m_ElfCodeItems.clear();
+	m_ElfDecompiledItems.clear();
 	m_ElfDebug = LoadElfDebugInfo(m_Elf);
 	// the names the disassembly shows: in a relocatable object the values are offsets in sections, not addresses.
 	// C++ names are demangled; the functions of the DWARF name what the symbols do not (a stripped file with its debug file)
@@ -2842,7 +2848,7 @@ bool CMainFrame::ResolveFunction(std::wstring const& text, uint64_t& address, st
 }
 
 LRESULT CMainFrame::OnDecompileFunction(WORD /*wNotifyCode*/, WORD /*wID*/, HWND /*hWndCtl*/, BOOL& /*bHandled*/) {
-	if (!m_PE)
+	if (!m_PE && !m_Elf)
 		return 0;
 	CDisassembleFunctionDlg dlg(m_DisassembleFunction, this, L"Decompile Function", L"Decompile");
 	if (dlg.DoModal(m_hWnd) != IDOK)
@@ -4150,7 +4156,7 @@ LRESULT CMainFrame::OnDecompiled(UINT, WPARAM, LPARAM lParam, BOOL&) {
 }
 
 bool CMainFrame::DecompileFunction(uint64_t address) {
-	if (!m_PE)
+	if (!m_PE && !m_Elf)
 		return false;
 	std::wstring error;
 	auto decompiler = Decompiler(error);
@@ -4158,24 +4164,48 @@ bool CMainFrame::DecompileFunction(uint64_t address) {
 		AtlMessageBox(m_hWnd, error.c_str(), IDR_MAINFRAME, MB_ICONWARNING);
 		return false;
 	}
-	auto base = m_PE.GetImageBase();
-	if (address < base || address - base > 0xFFFFFFFFULL)
-		return false;
-	auto rva = (uint32_t)(address - base);
 
-	auto itemType = TreeItemWithIndex(TreeItemType::Decompiled, (int64_t)rva << ItemShift);
-	if (auto it = m_Views.find(itemType); it != m_Views.end()) {
-		ShowView(it->second->GetHTreeItem());
-		return true;
-	}
-
-	// named as its disassembly is, and next to it
+	TreeItemType itemType;
 	std::wstring name;
-	auto parent = FunctionPlace(rva, name);
+	HTREEITEM hParent;
+	if (m_Elf) {
+		// An ELF file: code (of an executable section, or segment if the sections were stripped). Its views are found by
+		// their addresses, which do not fit in an item's index (a kernel's are at 0xFFFFFFFF8...); they are named as its
+		// disassembly is, at the root as it is
+		if (!IsElfCode(address)) {
+			AtlMessageBox(m_hWnd, std::format(L"0x{:X} is not in code.", address).c_str(), IDR_MAINFRAME, MB_ICONWARNING);
+			return false;
+		}
+		if (auto it = m_ElfDecompiledItems.find(address); it != m_ElfDecompiledItems.end()) {
+			if (auto view = m_Views.find(it->second); view != m_Views.end()) {
+				ShowView(view->second->GetHTreeItem());
+				return true;
+			}
+			m_ElfDecompiledItems.erase(it);
+		}
+		itemType = TreeItemWithIndex(TreeItemType::Decompiled, (int64_t)(++m_ElfCodeViews) << ItemShift);
+		if (auto resolved = ResolveVa(address); !resolved.empty() && resolved.find(L"+0x") == std::wstring::npos)
+			name = FunctionName(resolved);
+		hParent = m_hRoot;
+	}
+	else {
+		auto base = m_PE.GetImageBase();
+		if (address < base || address - base > 0xFFFFFFFFULL)
+			return false;
+		auto rva = (uint32_t)(address - base);
 
-	auto hParent = PlaceItem(parent);
-	if (!hParent)
-		return false;
+		itemType = TreeItemWithIndex(TreeItemType::Decompiled, (int64_t)rva << ItemShift);
+		if (auto it = m_Views.find(itemType); it != m_Views.end()) {
+			ShowView(it->second->GetHTreeItem());
+			return true;
+		}
+
+		// named as its disassembly is, and next to it
+		auto parent = FunctionPlace(rva, name);
+		hParent = PlaceItem(parent);
+		if (!hParent)
+			return false;
+	}
 	auto title = std::format(L"{} (C)", name.empty() ? std::format(L"0x{:X}", address) : name);
 
 	// the view is there at once: the code comes when the decompiler's thread is done with it
@@ -4218,8 +4248,21 @@ bool CMainFrame::DecompileFunction(uint64_t address) {
 	m_Tabs.AddPage(view->GetHwnd(), view->GetTitle(), image, view);
 	m_Views.insert({ itemType, view });
 	m_Views2.insert({ view->GetHwnd(), itemType });
+	if (m_Elf)
+		m_ElfDecompiledItems[address] = itemType;
 	RecordNavigation();
 	return true;
+}
+
+// An address of the ELF file's code: in an executable section, or (the sections stripped) an executable segment
+bool CMainFrame::IsElfCode(uint64_t address) const {
+	constexpr uint64_t ShfExecInstr = 4;
+	if (auto section = m_Elf.SectionOfAddress(address); section >= 0)
+		return (m_Elf.Sections()[section].Flags & ShfExecInstr) != 0;
+	constexpr uint32_t PtLoad = 1, PfExecute = 1;
+	return std::ranges::any_of(m_Elf.ProgramHeaders(), [&](auto const& ph) {
+		return ph.Type == PtLoad && (ph.Flags & PfExecute) && address >= ph.VirtualAddress && address - ph.VirtualAddress < ph.MemorySize;
+	});
 }
 
 //
@@ -4766,6 +4809,13 @@ HTREEITEM CMainFrame::PlaceItem(TreeItemType parent) {
 // linking stub as the function it jumps to
 std::unordered_map<std::wstring, uint64_t> CMainFrame::FunctionLinks(GhidraDecompiler::FunctionRefs const& functions) const {
 	std::unordered_map<std::wstring, uint64_t> links;
+	// an ELF file: the functions of its code (not the imports: their addresses are outside it)
+	if (m_Elf) {
+		for (auto const& [fname, va] : functions)
+			if (IsElfCode(va))
+				links.try_emplace(std::wstring(CA2W(fname.c_str(), CP_UTF8)), va);
+		return links;
+	}
 	auto base = m_PE.GetImageBase();
 	auto pe64 = m_PE.GetFileInfo()->IsPE64;
 	uint64_t imageSize = pe64 ? m_PE.GetNTHeader()->NTHdr64.OptionalHeader.SizeOfImage : m_PE.GetNTHeader()->NTHdr32.OptionalHeader.SizeOfImage;
@@ -4936,6 +4986,8 @@ LRESULT CMainFrame::OnDisassembleFunction(WORD /*wNotifyCode*/, WORD /*wID*/, HW
 }
 
 bool CMainFrame::DisassembleFunction(uint64_t address) {
+	if (m_Elf)
+		return ShowElfAddress(address, true);
 	if (!m_PE)
 		return false;
 	auto base = m_PE.GetImageBase();
@@ -5869,7 +5921,7 @@ LRESULT CMainFrame::OnXrefsBuilt(UINT, WPARAM wParam, LPARAM lParam, BOOL&) {
 }
 
 bool CMainFrame::GoToVa(uint64_t va) {
-	if (!m_PE)
+	if (!m_PE && !m_Elf)
 		return false;
 
 	// a disassembly that already shows the address
@@ -5880,6 +5932,8 @@ bool CMainFrame::GoToVa(uint64_t va) {
 			RecordNavigation();
 			return true;
 		}
+	if (m_Elf)
+		return ShowElfAddress(va, true);
 
 	GoToOptions options;
 	options.Kind = GoToKind::Va;

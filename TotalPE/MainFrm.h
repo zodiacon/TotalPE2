@@ -230,6 +230,7 @@ private:
 	bool OpenElf(PCWSTR path);
 	void BuildElfTree(int iconSize);
 	bool ShowElfCode(int section, uint64_t offset);
+	bool IsElfCode(uint64_t address) const;
 	void ResetFileState();
 	std::wstring CurrentPath() const;
 	CString DoFileOpen() const;
@@ -613,6 +614,7 @@ private:
 	ElfDebugInfo m_ElfDebug;			// of the ELF file: in it, or in its debug file	// the functions and data of the ELF file, by address: the disassembly shows their names
 	int m_ElfCodeViews{ 0 };
 	std::unordered_map<uint64_t, TreeItemType> m_ElfCodeItems;	// the code views of the ELF file, by address
+	std::unordered_map<uint64_t, TreeItemType> m_ElfDecompiledItems;	// its decompiled functions, by address
 	std::vector<GuardTable> m_GuardTables;	// of the PE file
 	std::vector<FlatResource> m_FlatResources;
 	static constexpr int TreeIconSize = 16;	// at 96 DPI

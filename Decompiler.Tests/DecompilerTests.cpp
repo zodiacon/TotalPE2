@@ -7,6 +7,7 @@
 #include <filesystem>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "TestImage.h"
@@ -142,6 +143,23 @@ TEST_CASE("A call of a function that has a name", "[decompiler]") {
 	auto code = f.Decompile(Code, "Caller");
 	CHECK_THAT(code, ContainsSubstring("Helper()"));
 	CHECK(std::find(f.Functions.begin(), f.Functions.end(), std::pair<std::string, uint64_t>("Helper", helper)) != f.Functions.end());
+}
+
+// A function of an anonymous namespace, as the symbols name it: MSVC's (`anonymous namespace'), Itanium's (a C++ ELF file's)
+TEST_CASE("A call of a function of an anonymous namespace", "[decompiler]") {
+	auto name = GENERATE(std::string("`anonymous namespace'::Helper"), std::string("(anonymous namespace)::Helper"));
+	Fixture f;
+	auto helper = Code + 0x100;
+	f.Image.At(Code)
+		.Bytes({ 0x48, 0x83, 0xEC, 0x28 })		// sub rsp, 28h
+		.Call(helper)
+		.Bytes({ 0x48, 0x83, 0xC4, 0x28, 0xC3 });	// add rsp, 28h; ret
+	f.Image.At(helper).Bytes({ 0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3 });	// mov eax, 42; ret
+	f.Decompiler.SetNameSource([=](uint64_t address) { return address == helper ? name : std::string(); });
+	f.Open();
+	auto code = f.Decompile(Code, "Caller");
+	CHECK_THAT(code, ContainsSubstring(name + "()"));
+	CHECK(std::find(f.Functions.begin(), f.Functions.end(), std::pair<std::string, uint64_t>(name, helper)) != f.Functions.end());
 }
 
 TEST_CASE("A call through an import", "[decompiler]") {

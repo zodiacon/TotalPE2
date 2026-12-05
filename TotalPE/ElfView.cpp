@@ -356,8 +356,12 @@ bool CElfView::OnRightClickList(HWND, int row, int, POINT const& pt) const {
 		return false;
 	auto const& r = m_Rows[row];
 	bool disassemble = r.Code && r.Go != Target::None && r.Go != Target::FileOffset && ArchOfElfMachine(m_Elf.Machine()).has_value();
+	// a function (not a section, nor where a compile unit's code starts), at an address (not in a relocatable object)
+	bool decompile = disassemble && r.Go == Target::Address && m_Kind != ElfViewKind::Sections && m_Kind != ElfViewKind::CompileUnits;
 	CMenu menu;
 	menu.CreatePopupMenu();
+	if (decompile)
+		menu.AppendMenu(MF_STRING, ID_EXPORT_DECOMPILE, L"De&compile");
 	if (disassemble)
 		menu.AppendMenu(MF_STRING, ID_VIEW_DISASSEMBLE, L"&Disassemble");
 	if (r.Go != Target::None)
@@ -366,6 +370,7 @@ bool CElfView::OnRightClickList(HWND, int row, int, POINT const& pt) const {
 		menu.AppendMenu(MF_SEPARATOR);
 	menu.AppendMenu(MF_STRING, ID_EDIT_COPY, L"&Copy\tCtrl+C");
 	switch (Frame()->ShowContextMenu(menu, TPM_RETURNCMD, pt.x, pt.y, m_hWnd)) {
+		case ID_EXPORT_DECOMPILE: Frame()->DecompileFunction(r.Where); break;
 		case ID_VIEW_DISASSEMBLE: Show(r, true); break;
 		case ID_STRINGS_HEX: Show(r, false); break;
 		case ID_EDIT_COPY: ClipboardHelper::CopyText(m_hWnd, ListViewHelper::GetSelectedRowsAsString(m_List)); break;
