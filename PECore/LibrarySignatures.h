@@ -51,6 +51,8 @@ public:
 
 private:
 	void Index() const;
+	// (Load of the data of a file of TPESIG2, compressed)
+	bool Load2(std::string const& compressed, uint64_t raw);
 
 	std::vector<Signature> m_Signatures;
 	// by machine, the number of fixed bytes they start with (at most 16), and those bytes: the signatures

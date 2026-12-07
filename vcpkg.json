@@ -13,6 +13,7 @@
     "detours",
     "lexilla",
     "lief",
+    "liblzma",
     "nlohmann-json",
     "scintilla",
     "webview2",

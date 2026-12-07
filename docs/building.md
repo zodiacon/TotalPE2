@@ -50,9 +50,10 @@ The prototypes of Windows functions, the Windows API window and the names of con
 | File | Libraries |
 |------|-----------|
 | `msvc.sig` | The C runtime, vcruntime, the STL, ConcRT, the UCRT, delay loading, COM support |
-| `msvcd.sig` | The same, from debug builds |
 | `atl.sig` | ATL's static library |
 | `wdk.sig` | Kernel drivers: the kernel's C runtime, the stack cookie and `GsDriverEntry`, ntstrsafe, wdmsec, KMDF's stub |
+
+There are none of debug builds (`libcmtd`, `libucrtd`...): such binaries are rare in the wild. Add them with **Tools > Add Library Signatures** if needed.
 
 Signatures made by users (**Tools > Add Library Signatures**) go to `%LOCALAPPDATA%\TotalPE\Signatures`.
 

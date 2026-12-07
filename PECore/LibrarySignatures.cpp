@@ -8,6 +8,7 @@
 #include <set>
 #include <sstream>
 #include <compressapi.h>
+#include <lzma.h>
 
 #pragma comment(lib, "cabinet.lib")
 
@@ -82,6 +83,56 @@ namespace {
 			masked += count;
 		return s.Code.size() >= LibrarySignatures::MinLength && s.Code.size() - masked >= LibrarySignatures::MinFixed;
 	}
+
+	void PutVarint(std::string& out, uint64_t value) {
+		do {
+			uint8_t b = value & 0x7F;
+			value >>= 7;
+			out += (char)(value ? b | 0x80 : b);
+		} while (value);
+	}
+
+	// Reads the parts of a file of signatures (TPESIG2) in turn; past their end (or a varint too long), not ok
+	struct Reader {
+		std::string_view data;
+		bool ok = true;
+
+		uint64_t Varint() {
+			uint64_t value = 0;
+			for (int shift = 0; ok; shift += 7) {
+				if (data.empty() || shift > 63) {
+					ok = false;
+					break;
+				}
+				uint8_t b = (uint8_t)data[0];
+				data.remove_prefix(1);
+				value |= uint64_t(b & 0x7F) << shift;
+				if (!(b & 0x80))
+					return value;
+			}
+			return 0;
+		}
+		template<typename T>
+		T Get() {
+			T value{};
+			if (!ok || data.size() < sizeof(T))
+				ok = false;
+			else {
+				memcpy(&value, data.data(), sizeof(T));
+				data.remove_prefix(sizeof(T));
+			}
+			return value;
+		}
+		std::string_view Bytes(size_t size) {
+			if (!ok || data.size() < size) {
+				ok = false;
+				return {};
+			}
+			auto bytes = data.substr(0, size);
+			data.remove_prefix(size);
+			return bytes;
+		}
+	};
 }
 
 size_t LibrarySignatures::AddObject(CoffObject const& object) {
@@ -159,15 +210,15 @@ size_t LibrarySignatures::AddLibrary(LibArchive const& library) {
 }
 
 void LibrarySignatures::Finish() {
-	// by code (the bytes the linker writes as 0): one of each name; of several names, ambiguous
+	// by code (the bytes the linker writes are 0: they are not compared, and so the files compress better): one of each name;
+	// of several names, ambiguous
 	std::map<std::string, size_t> byCode;
 	std::vector<Signature> kept;
 	for (auto& s : m_Signatures) {
-		std::string key((char const*)&s.Machine, 2);
-		auto code = s.Code;
 		for (auto const& [offset, count] : s.Masked)
-			std::fill_n(code.begin() + offset, count, 0);
-		key.append((char const*)code.data(), code.size());
+			std::fill_n(s.Code.begin() + offset, count, 0);
+		std::string key((char const*)&s.Machine, 2);
+		key.append((char const*)s.Code.data(), s.Code.size());
 		for (auto const& [offset, count] : s.Masked)
 			key += std::to_string(offset) + ":" + std::to_string(count) + ";";
 		auto [it, added] = byCode.try_emplace(key, kept.size());
@@ -180,47 +231,77 @@ void LibrarySignatures::Finish() {
 	m_Indexed = false;
 }
 
-// A file: "TPESIG1\0", the size of the data, then the data compressed (LZMS): the count; each: the machine, ambiguous, the
-// name, the code, the masked bytes, the calls
+// A file: "TPESIG2\0", the size of the data, then the data compressed (an xz stream, LZMA2). The data is in columns, which
+// compress better than the signatures one after the other (the numbers are varints):
+//   the count of names, the names (each ends with 0): those of the functions and of what they call
+//   the count of signatures; each: the machine (2 bytes), ambiguous (1), its name, the sizes of its code, masked and calls
+//   the masked bytes of each: the offset (from the one before), the count (1)
+//   the calls of each: the offset (from the one before), the name
+//   the code of each (the bytes the linker writes are 0)
+// (TPESIG1, read too: the data compressed with LZMS, each signature after the other, of fixed-size numbers)
 bool LibrarySignatures::Save(std::wstring const& path) const {
-	std::ostringstream out;
-	auto put = [&](auto value) { out.write((char const*)&value, sizeof(value)); };
-	auto putString = [&](std::string const& text) {
-		put((uint16_t)text.size());
-		out.write(text.data(), text.size());
+	std::unordered_map<std::string_view, uint32_t> ids;
+	std::string names, header, masked, calls, code;
+	uint32_t count = 0;
+	auto name = [&](std::string const& text) {
+		auto [it, added] = ids.try_emplace(text, count);
+		if (added) {
+			names.append(text.data(), text.size());
+			names += '\0';
+			count++;
+		}
+		return it->second;
 	};
-	put((uint32_t)m_Signatures.size());
 	for (auto const& s : m_Signatures) {
-		put(s.Machine);
-		put((uint8_t)s.Ambiguous);
-		putString(s.Name);
-		put((uint32_t)s.Code.size());
-		out.write((char const*)s.Code.data(), s.Code.size());
-		put((uint32_t)s.Masked.size());
-		for (auto const& [offset, count] : s.Masked) {
-			put(offset);
-			put(count);
+		header.append((char const*)&s.Machine, sizeof(s.Machine));
+		header += (char)s.Ambiguous;
+		PutVarint(header, name(s.Name));
+		PutVarint(header, s.Code.size());
+		PutVarint(header, s.Masked.size());
+		PutVarint(header, s.Calls.size());
+		uint32_t at = 0;
+		for (auto const& [offset, n] : s.Masked) {
+			PutVarint(masked, offset - at);
+			masked += (char)n;
+			at = offset;
 		}
-		put((uint32_t)s.Calls.size());
-		for (auto const& [offset, name] : s.Calls) {
-			put(offset);
-			putString(name);
+		at = 0;
+		for (auto const& [offset, target] : s.Calls) {
+			PutVarint(calls, offset - at);
+			PutVarint(calls, name(target));
+			at = offset;
 		}
+		auto start = code.size();
+		code.append((char const*)s.Code.data(), s.Code.size());
+		for (auto const& [offset, n] : s.Masked)
+			std::fill_n(code.begin() + start + offset, n, '\0');
 	}
-	auto data = out.str();
-	COMPRESSOR_HANDLE compressor = nullptr;
-	if (!::CreateCompressor(COMPRESS_ALGORITHM_LZMS, nullptr, &compressor))
+	std::string data;
+	PutVarint(data, count);
+	data += names;
+	PutVarint(data, m_Signatures.size());
+	data += header;
+	data += masked;
+	data += calls;
+	data += code;
+
+	// LZMA2 of the best preset, of a dictionary no larger than the data (the memory to compress is about 10 times it)
+	lzma_options_lzma options;
+	if (lzma_lzma_preset(&options, 9 | LZMA_PRESET_EXTREME))
 		return false;
-	SIZE_T size = 0;
-	::Compress(compressor, data.data(), data.size(), nullptr, 0, &size);
-	std::string compressed(size, '\0');
-	bool ok = ::Compress(compressor, data.data(), data.size(), compressed.data(), compressed.size(), &size);
-	::CloseCompressor(compressor);
-	if (!ok)
+	uint32_t dictionary = LZMA_DICT_SIZE_MIN;
+	while (dictionary < data.size() && dictionary < options.dict_size)
+		dictionary *= 2;
+	options.dict_size = dictionary;
+	lzma_filter filters[] = { { LZMA_FILTER_LZMA2, &options }, { LZMA_VLI_UNKNOWN, nullptr } };
+	std::string compressed(lzma_stream_buffer_bound(data.size()), '\0');
+	size_t size = 0;
+	if (lzma_stream_buffer_encode(filters, LZMA_CHECK_CRC32, nullptr, (uint8_t const*)data.data(), data.size(),
+		(uint8_t*)compressed.data(), &size, compressed.size()) != LZMA_OK)
 		return false;
 	std::ofstream file(path, std::ios::binary);
 	uint64_t raw = data.size();
-	file.write("TPESIG1", 8);
+	file.write("TPESIG2", 8);
 	file.write((char const*)&raw, sizeof(raw));
 	file.write(compressed.data(), size);
 	return (bool)file;
@@ -234,9 +315,13 @@ bool LibrarySignatures::Load(std::wstring const& path) {
 	uint64_t raw = 0;
 	file.read(magic, 8);
 	file.read((char*)&raw, sizeof(raw));
-	if (!file || memcmp(magic, "TPESIG1", 8) != 0 || raw > (1ull << 31))
+	if (!file || raw > (1ull << 31))
 		return false;
 	std::string compressed((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+	if (memcmp(magic, "TPESIG2", 8) == 0)
+		return Load2(compressed, raw);
+	if (memcmp(magic, "TPESIG1", 8) != 0)
+		return false;
 	std::string data(raw, '\0');
 	DECOMPRESSOR_HANDLE decompressor = nullptr;
 	if (!::CreateDecompressor(COMPRESS_ALGORITHM_LZMS, nullptr, &decompressor))
@@ -299,6 +384,84 @@ bool LibrarySignatures::Load(std::wstring const& path) {
 			loaded.push_back(std::move(s));
 	}
 	if (!ok)
+		return false;
+	m_Signatures.insert(m_Signatures.end(), std::make_move_iterator(loaded.begin()), std::make_move_iterator(loaded.end()));
+	m_Indexed = false;
+	return true;
+}
+
+bool LibrarySignatures::Load2(std::string const& compressed, uint64_t raw) {
+	std::string data(raw, '\0');
+	uint64_t memory = 256 << 20;
+	size_t in = 0, size = 0;
+	if (lzma_stream_buffer_decode(&memory, 0, nullptr, (uint8_t const*)compressed.data(), &in, compressed.size(),
+		(uint8_t*)data.data(), &size, data.size()) != LZMA_OK || size != raw)
+		return false;
+
+	constexpr uint64_t MaxCount = 10'000'000, MaxSize = 1 << 20;
+	Reader reader{ data };
+	auto count = reader.Varint();
+	if (!reader.ok || count > MaxCount)
+		return false;
+	std::vector<std::string> names;
+	names.reserve(count);
+	for (uint64_t i = 0; i < count; i++) {
+		auto end = reader.data.find('\0');
+		if (end == std::string_view::npos)
+			return false;
+		names.emplace_back(reader.Bytes(end));
+		reader.Bytes(1);
+	}
+	auto nameOf = [&](std::string& name) {
+		auto id = reader.Varint();
+		if (id < names.size())
+			name = names[id];
+		else
+			reader.ok = false;
+	};
+
+	count = reader.Varint();
+	if (!reader.ok || count > MaxCount)
+		return false;
+	std::vector<Signature> loaded(count);
+	for (auto& s : loaded) {
+		s.Machine = reader.Get<uint16_t>();
+		s.Ambiguous = reader.Get<uint8_t>() != 0;
+		nameOf(s.Name);
+		auto code = reader.Varint(), masked = reader.Varint(), calls = reader.Varint();
+		if (!reader.ok || code > MaxSize || masked > MaxSize || calls > MaxSize)
+			return false;
+		s.Code.resize(code);
+		s.Masked.resize(masked);
+		s.Calls.resize(calls);
+	}
+	for (auto& s : loaded) {
+		uint64_t at = 0;
+		for (auto& [offset, n] : s.Masked) {
+			at += reader.Varint();
+			n = reader.Get<uint8_t>();
+			if (at + n > s.Code.size())
+				return false;
+			offset = (uint32_t)at;
+		}
+	}
+	for (auto& s : loaded) {
+		uint64_t at = 0;
+		for (auto& [offset, name] : s.Calls) {
+			at += reader.Varint();
+			nameOf(name);
+			if (at + 4 > s.Code.size())
+				return false;
+			offset = (uint32_t)at;
+		}
+	}
+	for (auto& s : loaded) {
+		auto code = reader.Bytes(s.Code.size());
+		if (!reader.ok)
+			return false;
+		memcpy(s.Code.data(), code.data(), code.size());
+	}
+	if (!reader.ok)
 		return false;
 	m_Signatures.insert(m_Signatures.end(), std::make_move_iterator(loaded.begin()), std::make_move_iterator(loaded.end()));
 	m_Indexed = false;

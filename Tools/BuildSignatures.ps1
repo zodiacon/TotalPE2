@@ -1,8 +1,7 @@
 # Builds the files of signatures of library functions that TotalPE has (TotalPE\Signatures\*.sig), from the static libraries
 # installed (x64, x86, ARM64):
 #   msvc.sig   the C runtime, vcruntime, the STL and ConcRT of the MSVC toolsets, the UCRT of the Windows SDKs (release
-#              builds), and delay loading, COM support (_com_ptr_t, _bstr_t), the legacy stdio definitions
-#   msvcd.sig  the same of debug builds (/MTd, /MDd)
+#              builds; those of debug builds are not made: they are rare in the wild), and delay loading, COM support (_com_ptr_t, _bstr_t), the legacy stdio definitions
 #   atl.sig    ATL's static library (atls)
 #   wdk.sig    of kernel drivers, from the WDKs: the kernel's C runtime (libcntpr), the stack cookie and GsDriverEntry
 #              (BufferOverflowK, BufferOverflowFastFailK), ntstrsafe, wdmsec (IoCreateDeviceSecure), stdunk, aux_klib, and
@@ -43,8 +42,6 @@ function Kernel([string[]]$names) {
 $sets = [ordered]@{
 	msvc  = @(Toolset 'libcmt.lib', 'libvcruntime.lib', 'libcpmt.lib', 'libconcrt.lib', 'msvcrt.lib', 'vcruntime.lib', 'msvcprt.lib',
 		'delayimp.lib', 'comsuppw.lib', 'comsupp.lib', 'legacy_stdio_definitions.lib') + @(Ucrt 'libucrt.lib')
-	msvcd = @(Toolset 'libcmtd.lib', 'libvcruntimed.lib', 'libcpmtd.lib', 'libconcrtd.lib', 'msvcrtd.lib', 'vcruntimed.lib',
-		'msvcprtd.lib', 'comsuppwd.lib', 'comsuppd.lib') + @(Ucrt 'libucrtd.lib')
 	atl   = @(Toolset 'atls.lib' 'atlmfc\lib')
 	wdk   = @(Kernel 'libcntpr.lib', 'BufferOverflowK.lib', 'BufferOverflowFastFailK.lib', 'ntstrsafe.lib', 'wdmsec.lib', 'stdunk.lib',
 		'aux_klib.lib')

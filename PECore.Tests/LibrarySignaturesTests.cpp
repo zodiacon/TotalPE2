@@ -93,7 +93,7 @@ TEST_CASE("Signatures are saved and read back", "[signatures]") {
 	for (size_t i = 0; i < read.Size(); i++) {
 		auto const& a = signatures.Signatures()[i];
 		auto const& b = read.Signatures()[i];
-		CHECK((a.Name == b.Name && a.Code == b.Code && a.Masked == b.Masked && a.Calls == b.Calls && a.Ambiguous == b.Ambiguous));
+		CHECK((a.Machine == b.Machine && a.Name == b.Name && a.Code == b.Code && a.Masked == b.Masked && a.Calls == b.Calls && a.Ambiguous == b.Ambiguous));
 	}
 	// not one
 	auto bad = (std::filesystem::temp_directory_path() / std::format(L"TotalPE.{}.bad", ::GetCurrentProcessId())).wstring();
@@ -134,6 +134,30 @@ TEST_CASE("Build a file of signatures", "[.][sigbuild]") {
 	size_t ambiguous = std::count_if(signatures.Signatures().begin(), signatures.Signatures().end(), [](auto const& s) { return s.Ambiguous; });
 	WARN("signatures: " << signatures.Size() << ", ambiguous: " << ambiguous);
 	REQUIRE(signatures.Save(std::wstring(out, out + strlen(out))));
+}
+
+// A file of signatures (TOTALPE_SIG_FILE, of any version) written again (TOTALPE_SIG_OUT) in the format of now
+TEST_CASE("Convert a file of signatures", "[.][sigconvert]") {
+	char file[MAX_PATH]{}, out[MAX_PATH]{};
+	::GetEnvironmentVariableA("TOTALPE_SIG_FILE", file, sizeof(file));
+	::GetEnvironmentVariableA("TOTALPE_SIG_OUT", out, sizeof(out));
+	REQUIRE(file[0]);
+	REQUIRE(out[0]);
+	LibrarySignatures signatures;
+	REQUIRE(signatures.Load(std::wstring(file, file + strlen(file))));
+	auto before = signatures.Size();
+	signatures.Finish();
+	CHECK(signatures.Size() == before);
+	REQUIRE(signatures.Save(std::wstring(out, out + strlen(out))));
+	LibrarySignatures read;
+	REQUIRE(read.Load(std::wstring(out, out + strlen(out))));
+	REQUIRE(read.Size() == signatures.Size());
+	for (size_t i = 0; i < read.Size(); i++) {
+		auto const& a = signatures.Signatures()[i];
+		auto const& b = read.Signatures()[i];
+		REQUIRE((a.Machine == b.Machine && a.Name == b.Name && a.Code == b.Code && a.Masked == b.Masked && a.Calls == b.Calls && a.Ambiguous == b.Ambiguous));
+	}
+	WARN("signatures: " << signatures.Size());
 }
 
 // How many of the functions of an image (TOTALPE_SIG_EXE: those of its exception data) a file of signatures (TOTALPE_SIG_FILE)

@@ -685,13 +685,16 @@
     </ItemGroup>
     <Copy SourceFiles="@(DecompilerLanguages)" DestinationFiles="@(DecompilerLanguages->'$(OutDir)Decompiler\languages\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
   </Target>
-  <!-- the Win32 metadata (if GetWin32Metadata.ps1 got it) next to the executable, with its license -->
+  <!-- the library signatures next to the executable (and none that are no longer in Signatures) -->
   <Target Name="CopyLibrarySignatures" AfterTargets="Build">
     <ItemGroup>
       <LibrarySignatures Include="$(ProjectDir)Signatures\*.sig" />
+      <StaleLibrarySignatures Include="$(OutDir)Signatures\*.sig" Exclude="@(LibrarySignatures->'$(OutDir)Signatures\%(Filename)%(Extension)')" />
     </ItemGroup>
     <Copy SourceFiles="@(LibrarySignatures)" DestinationFolder="$(OutDir)Signatures" SkipUnchangedFiles="true" />
+    <Delete Files="@(StaleLibrarySignatures)" />
   </Target>
+  <!-- the Win32 metadata (if GetWin32Metadata.ps1 got it) next to the executable, with its license -->
   <Target Name="CopyWin32Metadata" AfterTargets="Build" Condition="Exists('$(SolutionDir)Win32Metadata\Windows.Win32.winmd')">
     <Copy SourceFiles="$(SolutionDir)Win32Metadata\Windows.Win32.winmd" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
     <Copy SourceFiles="$(SolutionDir)Win32Metadata\sdk_license.txt" DestinationFiles="$(OutDir)Win32Metadata_license.txt" SkipUnchangedFiles="true" />
